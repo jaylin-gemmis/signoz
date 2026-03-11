@@ -1,0 +1,42 @@
+apiVersion: zookeeper.pravega.io/v1beta1
+kind: ZookeeperCluster
+metadata:
+  name: zookeeper
+  namespace: signoz
+spec:
+  replicas: 3
+  image:
+    repository: pravega/zookeeper
+    tag: 0.2.15
+    pullPolicy: Always
+  pod:
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+          - matchExpressions:
+            - key: role
+              operator: In
+              values:
+              - infra
+              - storage
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app: zookeeper
+            topologyKey: kubernetes.io/hostname
+  persistence:
+    reclaimPolicy: Retain
+    spec:
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 20Gi

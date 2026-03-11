@@ -1,0 +1,55 @@
+apiVersion: clickhouse.altinity.com/v1
+kind: ClickHouseInstallation
+metadata:
+  name: signoz
+  namespace: signoz
+spec:
+  configuration:
+    clusters:
+      - name: cluster
+        layout:
+          shardsCount: 1
+          replicasCount: 2
+    profiles:
+      default/enable_json_type: 1
+    settings:
+        max_server_memory_usage: "10737418240"
+    zookeeper:
+      nodes:
+        - host: zookeeper-0.zookeeper-headless.signoz.svc.cluster.local
+          port: 2181
+        - host: zookeeper-1.zookeeper-headless.signoz.svc.cluster.local
+          port: 2181
+        - host: zookeeper-2.zookeeper-headless.signoz.svc.cluster.local
+          port: 2181
+    users:
+      default/password: ""
+      default/networks/ip:
+        - "::/0"
+  defaults:
+    templates:
+      podTemplate: clickhouse-pod
+      dataVolumeClaimTemplate: data-volume
+  templates:
+    podTemplates:
+      - name: clickhouse-pod
+        spec:
+          containers:
+            - name: clickhouse
+              image: clickhouse/clickhouse-server:25.5.6
+              resources:
+                requests:
+                  cpu: "2.5"
+                  memory: "9Gi"
+                limits:
+                  cpu: "5"
+                  memory: "18Gi"
+    volumeClaimTemplates:
+      - name: data-volume
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 550Gi
+          storageClassName: local-path

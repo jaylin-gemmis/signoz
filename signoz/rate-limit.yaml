@@ -1,0 +1,12 @@
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: otel-rate-limit
+  namespace: signoz
+spec:
+  rateLimit:
+    average: 10
+    burst: 30
+    period: 1s
+    sourceCriterion:
+      requestHeaderName: CF-Connecting-IP

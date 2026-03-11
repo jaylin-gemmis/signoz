@@ -1,0 +1,31 @@
+clickhouse:
+  enabled: false
+externalClickhouse:
+  host: clickhouse-signoz.signoz.svc.cluster.local
+  cluster: cluster
+  database: signoz_metrics
+  traceDatabase: signoz_traces
+  logDatabase: signoz_logs
+  user: default
+  password: ""
+  httpPort: 8123
+  tcpPort: 9000
+zookeeper:
+  enabled: false
+kafka:
+  enabled: false
+signoz-otel-gateway:
+  enabled: false
+schemaMigrator:
+  enableReplication: true
+otelCollector:
+  replicaCount: 2
+signoz:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "3Gi"
+    limits:
+      cpu: "2"
+      memory: "5Gi"
