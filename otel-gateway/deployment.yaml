@@ -13,8 +13,6 @@ spec:
       labels:
         app: otel-gateway
     spec:
-      nodeSelector:
-        role: app
       containers:
         - name: collector
           image: signoz/signoz-otel-collector:v0.129.12

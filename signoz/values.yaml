@@ -20,8 +20,13 @@ schemaMigrator:
   enableReplication: true
 otelCollector:
   replicaCount: 2
+  command:
+    extraArgs:
+      - "--manager-config="
 signoz:
   replicaCount: 1
+  service:
+    type: NodePort
   resources:
     requests:
       cpu: "500m"
@@ -29,3 +34,6 @@ signoz:
     limits:
       cpu: "2"
       memory: "5Gi"
+  persistence:
+    storageClass: ebs-sc-retain
+    size: 20Gi

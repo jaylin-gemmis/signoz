@@ -34,23 +34,26 @@ data:
             endpoint: 0.0.0.0:4318
       kafka/traces:
         brokers:
-          - kafka-kafka-bootstrap.signoz.svc.cluster.local:9092
-        topic: signoz-traces
-        encoding: otlp_proto
+          - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+        traces:
+          topic: signoz-traces
+          encoding: otlp_proto
         group_id: signoz-traces-consumer
         initial_offset: earliest
       kafka/logs:
         brokers:
-          - kafka-kafka-bootstrap.signoz.svc.cluster.local:9092
-        topic: signoz-logs
-        encoding: otlp_proto
+          - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+        logs:
+          topic: signoz-logs
+          encoding: otlp_proto
         group_id: signoz-logs-consumer
         initial_offset: earliest
       kafka/metrics:
         brokers:
-          - kafka-kafka-bootstrap.signoz.svc.cluster.local:9092
-        topic: signoz-metrics
-        encoding: otlp_proto
+          - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+        metrics:
+          topic: signoz-metrics
+          encoding: otlp_proto
         group_id: signoz-metrics-consumer
         initial_offset: earliest
     exporters:
