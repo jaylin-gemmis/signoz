@@ -13,9 +13,22 @@ spec:
       labels:
         app: otel-gateway
     spec:
+      initContainers:
+        - name: download-geoip
+          image: amazon/aws-cli:2.27.31
+          command: ['sh', '-c', 'aws s3 cp s3://signzo-geomap/GeoLite2-City.mmdb /geoip/GeoLite2-City.mmdb']
+          env:
+            - name: AWS_REGION
+              value: ap-southeast-1
+          envFrom:
+            - secretRef:
+                name: aws-s3-credentials
+          volumeMounts:
+            - name: geoip-data
+              mountPath: /geoip
       containers:
         - name: collector
-          image: signoz/signoz-otel-collector:v0.129.12
+          image: otel/opentelemetry-collector-contrib:0.129.1
           args:
             - --config=/conf/config.yaml
           ports:
@@ -37,7 +50,12 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /conf
+            - name: geoip-data
+              mountPath: /geoip
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: otel-gateway-config
+        - name: geoip-data
+          emptyDir: {}

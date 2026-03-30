@@ -11,11 +11,44 @@ data:
           grpc:
             endpoint: 0.0.0.0:4317
             max_recv_msg_size_mib: 16
+            include_metadata: true
           http:
             endpoint: 0.0.0.0:4318
             cors:
               allowed_origins: ["*"]
+            include_metadata: true
     processors:
+      # 從 HAProxy/CloudFlare header 提取真實 client IP
+      attributes/extract-ip:
+        actions:
+          - key: client.address
+            from_context: cf-connecting-ip
+            action: insert
+      # 用 client IP 查詢 GeoIP 資訊
+      geoip:
+        context: record
+        attributes:
+          - client.address
+        providers:
+          maxmind:
+            database_path: /geoip/GeoLite2-City.mmdb
+      # 移除不需要的 geo 欄位
+      attributes/cleanup-geo:
+        actions:
+          - key: geo.continent_code
+            action: delete
+          - key: geo.location.lat
+            action: delete
+          - key: geo.location.lon
+            action: delete
+          - key: geo.postal_code
+            action: delete
+          - key: geo.region_iso_code
+            action: delete
+          - key: geo.region_name
+            action: delete
+          - key: geo.timezone
+            action: delete
       batch:
         send_batch_size: 5000
         timeout: 5s
@@ -54,11 +87,11 @@ data:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/traces]
         logs:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/logs]
         metrics:
           receivers: [otlp]
