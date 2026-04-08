@@ -43,10 +43,6 @@ data:
             action: delete
           - key: geo.postal_code
             action: delete
-          - key: geo.region_iso_code
-            action: delete
-          - key: geo.region_name
-            action: delete
           - key: geo.timezone
             action: delete
       batch:
