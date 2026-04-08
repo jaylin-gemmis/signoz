@@ -13,7 +13,7 @@ spec:
     profiles:
       default/enable_json_type: 1
     settings:
-        max_server_memory_usage: "10737418240"
+        max_server_memory_usage: "16106127360"
     zookeeper:
       nodes:
         - host: zookeeper-0.zookeeper-headless.signoz.svc.cluster.local
@@ -40,10 +40,10 @@ spec:
               resources:
                 requests:
                   cpu: "2.5"
-                  memory: "9Gi"
+                  memory: "12Gi"
                 limits:
                   cpu: "5"
-                  memory: "18Gi"
+                  memory: "23Gi"
     volumeClaimTemplates:
       - name: data-volume
         spec:
