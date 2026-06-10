@@ -1,0 +1,5 @@
+apiVersion: v2
+name: otel-gateway
+description: OTel Gateway with GeoIP for SigNoz
+version: 1.0.0
+appVersion: "0.129.1"

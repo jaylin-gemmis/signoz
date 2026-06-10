@@ -1,0 +1,4 @@
+apiVersion: v2
+name: clickhouse-init
+description: ClickHouse Materialized Views and Dictionary init job for SigNoz
+version: 1.0.0

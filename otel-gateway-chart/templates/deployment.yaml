@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-gateway
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: otel-gateway
+  template:
+    metadata:
+      labels:
+        app: otel-gateway
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      initContainers:
+        - name: download-geoip
+          image: {{ .Values.image.awsCli }}
+          command: ['sh', '-c', 'aws s3 cp {{ .Values.geoip.s3Path }} /geoip/{{ .Values.geoip.databaseFile }}']
+          env:
+            - name: AWS_REGION
+              value: {{ .Values.geoip.awsRegion }}
+          volumeMounts:
+            - name: geoip-data
+              mountPath: /geoip
+      containers:
+        - name: collector
+          image: {{ .Values.image.collector }}
+          args:
+            - --config=/conf/config.yaml
+          ports:
+            - containerPort: 4317
+            - containerPort: 4318
+            - containerPort: 13133
+          resources:
+            requests:
+              cpu: {{ .Values.resources.requests.cpu }}
+              memory: {{ .Values.resources.requests.memory }}
+            limits:
+              cpu: {{ .Values.resources.limits.cpu }}
+              memory: {{ .Values.resources.limits.memory }}
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            initialDelaySeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+            - name: geoip-data
+              mountPath: /geoip
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: otel-gateway-config
+        - name: geoip-data
+          emptyDir: {}

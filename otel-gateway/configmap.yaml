@@ -56,7 +56,7 @@ data:
       kafka/traces:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
-        topic: signoz-traces
+        topic: signoz-traces-v1
         encoding: otlp_proto
         producer:
           compression: lz4
@@ -64,14 +64,14 @@ data:
       kafka/logs:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
-        topic: signoz-logs
+        topic: signoz-logs-v1
         encoding: otlp_proto
         producer: 
           max_message_bytes: 5242880
       kafka/metrics:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
-        topic: signoz-metrics
+        topic: signoz-metrics-v1
         encoding: otlp_proto
         producer:
           max_message_bytes: 5242880

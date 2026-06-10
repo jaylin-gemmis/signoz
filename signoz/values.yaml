@@ -23,10 +23,53 @@ otelCollector:
   command:
     extraArgs:
       - "--manager-config="
+  config:
+    receivers:
+      kafka/traces:
+        brokers:
+          - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+        traces:
+          topic: signoz-traces-v1
+          encoding: otlp_proto
+        group_id: signoz-traces-consumer
+        initial_offset: earliest
+      kafka/logs:
+        brokers:
+          - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+        logs:
+          topic: signoz-logs-v1
+          encoding: otlp_proto
+        group_id: signoz-logs-consumer
+        initial_offset: earliest
+      kafka/metrics:
+        brokers:
+          - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+        metrics:
+          topic: signoz-metrics-v1
+          encoding: otlp_proto
+        group_id: signoz-metrics-consumer
+        initial_offset: earliest
+    service:
+      pipelines:
+        logs:
+          receivers:
+            - kafka/logs
+            - httplogreceiver/heroku
+            - httplogreceiver/json
+        metrics:
+          receivers:
+            - kafka/metrics
+        traces:
+          receivers:
+            - kafka/traces
+            - jaeger
 signoz:
   replicaCount: 1
   service:
-    type: NodePort
+    type: LoadBalancer
+    annotations:
+      service.beta.kubernetes.io/aws-load-balancer-type: nlb
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internal
   resources:
     requests:
       cpu: "500m"

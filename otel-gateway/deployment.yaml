@@ -13,16 +13,14 @@ spec:
       labels:
         app: otel-gateway
     spec:
+      serviceAccountName: signoz-s3-reader
       initContainers:
         - name: download-geoip
           image: amazon/aws-cli:2.27.31
-          command: ['sh', '-c', 'aws s3 cp s3://signzo-geomap/GeoLite2-City.mmdb /geoip/GeoLite2-City.mmdb']
+          command: ['sh', '-c', 'aws s3 cp s3://john-sre-openobserve-data-186048966175/geoip/GeoLite2-City.mmdb /geoip/GeoLite2-City.mmdb']
           env:
             - name: AWS_REGION
               value: ap-southeast-1
-          envFrom:
-            - secretRef:
-                name: aws-s3-credentials
           volumeMounts:
             - name: geoip-data
               mountPath: /geoip

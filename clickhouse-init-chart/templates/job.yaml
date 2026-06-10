@@ -1,0 +1,33 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: clickhouse-init-mv
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      containers:
+        - name: init
+          image: {{ .Values.clickhouse.image }}
+          command:
+            - clickhouse-client
+            - --host
+            - {{ .Values.clickhouse.host }}
+            - --port
+            - "{{ .Values.clickhouse.port }}"
+            - --multiquery
+            - --queries-file
+            - /sql/init.sql
+          volumeMounts:
+            - name: sql
+              mountPath: /sql
+      volumes:
+        - name: sql
+          configMap:
+            name: clickhouse-init-sql
+      restartPolicy: OnFailure

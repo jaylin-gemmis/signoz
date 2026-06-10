@@ -3,8 +3,11 @@ kind: Service
 metadata:
   name: otel-gateway
   namespace: signoz
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
 spec:
-  type: NodePort
+  type: LoadBalancer
   selector:
     app: otel-gateway
   ports:

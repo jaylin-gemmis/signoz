@@ -1,0 +1,49 @@
+replicaCount: 2
+
+image:
+  collector: otel/opentelemetry-collector-contrib:0.129.1
+  awsCli: amazon/aws-cli:2.27.31
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: 1
+    memory: 2Gi
+
+# IRSA ServiceAccount
+serviceAccount:
+  name: signoz-s3-reader
+  irsaRoleArn: arn:aws:iam::186048966175:role/signoz-irsa-role
+
+# GeoIP S3
+geoip:
+  s3Path: s3://john-sre-openobserve-data-186048966175/geoip/GeoLite2-City.mmdb
+  awsRegion: ap-southeast-1
+  databaseFile: GeoLite2-City.mmdb
+
+# Kafka
+kafka:
+  brokers:
+    - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    traces: signoz-traces-v1
+    logs: signoz-logs-v1
+    metrics: signoz-metrics-v1
+  producer:
+    compression: lz4
+    maxMessageBytes: 5242880
+
+# IP header from HAProxy
+clientIpHeader: cf-connecting-ip
+
+# Memory limiter
+memoryLimiter:
+  limitMib: 1800
+  spikeLimitMib: 400
+
+# Batch
+batch:
+  sendBatchSize: 5000
+  timeout: 5s

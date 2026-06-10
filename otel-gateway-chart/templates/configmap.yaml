@@ -1,0 +1,98 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-gateway-config
+  namespace: {{ .Release.Namespace }}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            max_recv_msg_size_mib: 16
+            include_metadata: true
+          http:
+            endpoint: 0.0.0.0:4318
+            cors:
+              allowed_origins: ["*"]
+            include_metadata: true
+    processors:
+      attributes/extract-ip:
+        actions:
+          - key: client.address
+            from_context: {{ .Values.clientIpHeader }}
+            action: insert
+      geoip:
+        context: record
+        attributes:
+          - client.address
+        providers:
+          maxmind:
+            database_path: /geoip/{{ .Values.geoip.databaseFile }}
+      attributes/cleanup-geo:
+        actions:
+          - key: geo.continent_code
+            action: delete
+          - key: geo.location.lat
+            action: delete
+          - key: geo.location.lon
+            action: delete
+          - key: geo.postal_code
+            action: delete
+          - key: geo.timezone
+            action: delete
+      batch:
+        send_batch_size: {{ .Values.batch.sendBatchSize }}
+        timeout: {{ .Values.batch.timeout }}
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: {{ .Values.memoryLimiter.limitMib }}
+        spike_limit_mib: {{ .Values.memoryLimiter.spikeLimitMib }}
+    exporters:
+      kafka/traces:
+        brokers:
+          {{- range .Values.kafka.brokers }}
+          - {{ . }}
+          {{- end }}
+        topic: {{ .Values.kafka.topics.traces }}
+        encoding: otlp_proto
+        producer:
+          compression: {{ .Values.kafka.producer.compression }}
+          max_message_bytes: {{ .Values.kafka.producer.maxMessageBytes }}
+      kafka/logs:
+        brokers:
+          {{- range .Values.kafka.brokers }}
+          - {{ . }}
+          {{- end }}
+        topic: {{ .Values.kafka.topics.logs }}
+        encoding: otlp_proto
+        producer:
+          max_message_bytes: {{ .Values.kafka.producer.maxMessageBytes }}
+      kafka/metrics:
+        brokers:
+          {{- range .Values.kafka.brokers }}
+          - {{ . }}
+          {{- end }}
+        topic: {{ .Values.kafka.topics.metrics }}
+        encoding: otlp_proto
+        producer:
+          max_message_bytes: {{ .Values.kafka.producer.maxMessageBytes }}
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
+          exporters: [kafka/traces]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
+          exporters: [kafka/logs]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [kafka/metrics]
