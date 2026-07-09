@@ -52,6 +52,14 @@ data:
         check_interval: 1s
         limit_mib: 1800
         spike_limit_mib: 400
+      filter/drop-future:
+        error_mode: ignore
+        traces:
+          span:
+            - 'start_time_unix_nano > UnixNano(Now()) + 3600000000000'
+        logs:
+          log_record:
+            - 'time_unix_nano > UnixNano(Now()) + 3600000000000'
     exporters:
       kafka/traces:
         brokers:
@@ -83,11 +91,11 @@ data:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
+          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/traces]
         logs:
           receivers: [otlp]
-          processors: [memory_limiter, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
+          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/logs]
         metrics:
           receivers: [otlp]

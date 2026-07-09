@@ -47,3 +47,6 @@ memoryLimiter:
 batch:
   sendBatchSize: 5000
   timeout: 5s
+
+futureTimestampGuard:
+  toleranceNano: 3600000000000
