@@ -42,8 +42,15 @@ spec:
                   cpu: "2.5"
                   memory: "12Gi"
                 limits:
-                  cpu: "5"
+                  cpu: "7"
                   memory: "23Gi"
+          nodeSelector:
+            role: chi-signoz
+          tolerations:
+            - effect: NoSchedule
+              key: role
+              operator: Equal
+              value: chi-signoz
     volumeClaimTemplates:
       - name: data-volume
         spec:
