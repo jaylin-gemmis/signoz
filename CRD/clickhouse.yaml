@@ -14,6 +14,12 @@ spec:
       default/enable_json_type: 1
     settings:
         max_server_memory_usage: "16106127360"
+        # S3 冷儲存 disk + 分層 policy（hot=本地 NVMe, cold=S3）。認證走 IRSA（use_environment_credentials）。
+        storage_configuration/disks/s3_cold/type: s3
+        storage_configuration/disks/s3_cold/endpoint: https://signoz-data-clickhouse.s3.ap-southeast-1.amazonaws.com/data/
+        storage_configuration/disks/s3_cold/use_environment_credentials: "true"
+        storage_configuration/policies/tiered/volumes/default/disk: default
+        storage_configuration/policies/tiered/volumes/s3/disk: s3_cold
     zookeeper:
       nodes:
         - host: zookeeper-0.zookeeper-headless.signoz.svc.cluster.local
@@ -34,9 +40,18 @@ spec:
     podTemplates:
       - name: clickhouse-pod
         spec:
+          serviceAccountName: signoz-s3-reader
           containers:
             - name: clickhouse
               image: clickhouse/clickhouse-server:25.5.6
+              # 啟動探針：CH 載入大量 parts + s3 access check 啟動慢，給 5 分鐘寬容，
+              # 期間暫停 liveness/readiness，避免啟動未完成就被 probe 砍造成 CrashLoopBackOff。
+              startupProbe:
+                httpGet:
+                  path: /ping
+                  port: 8123
+                periodSeconds: 5
+                failureThreshold: 60
               resources:
                 requests:
                   cpu: "2.5"
