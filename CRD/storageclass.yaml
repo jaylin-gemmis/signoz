@@ -1,0 +1,16 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ebs-sc-retain
+# 允許線上擴容：改 PVC 的 storage 大小即可長大，不用重建 pod/資料（EBS 只能變大不能變小，
+# 且同一顆 volume 改完大小需等約 6 小時才能再改）。
+allowVolumeExpansion: true
+provisioner: ebs.csi.aws.com
+# PVC 被刪除時保留底層 EBS，避免誤刪造成資料消失。
+reclaimPolicy: Retain
+# 等 pod 排定後才建 volume，確保 EBS 與 pod 落在同一個 AZ（EBS 是 AZ-bound，
+# 否則 pod 被重新排程到別的 AZ 時會掛不上 volume）。
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: gp3
+  fsType: ext4
