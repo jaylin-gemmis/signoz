@@ -12,6 +12,14 @@ spec:
           replicasCount: 2
     profiles:
       default/enable_json_type: 1
+      # Dashboard 的 ClickHouse query 會把 $Operator_id 等多選變數展開成完整清單內嵌進 SQL，
+      # 一份清單約 79 KB（4142 個營運商），單一 query 會引用它 3~6 次。預設上限
+      # （query 262144 bytes / AST 5 萬節點）在現況已用掉九成，營運商再多幾百個就會
+      # 讓所有圖表報 code 62 Max query size exceeded。這三個都只是「接受門檻」，
+      # 不影響查詢計畫與執行行為，調大後預留約 30 倍成長空間。
+      default/max_query_size: "16777216"
+      default/max_ast_elements: "1000000"
+      default/max_expanded_ast_elements: "2000000"
     settings:
         max_server_memory_usage: "16106127360"
         # S3 冷儲存 disk + 分層 policy（hot=本地 NVMe, cold=S3）。認證走 IRSA（use_environment_credentials）。
