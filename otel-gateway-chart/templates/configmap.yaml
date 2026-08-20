@@ -18,11 +18,13 @@ data:
               allowed_origins: ["*"]
             include_metadata: true
     processors:
+      # 從 HAProxy/CloudFlare header 提取真實 client IP
       attributes/extract-ip:
         actions:
           - key: client.address
             from_context: {{ .Values.clientIpHeader }}
             action: insert
+      # 用 client IP 查詢 GeoIP 資訊
       geoip:
         context: record
         attributes:
@@ -30,6 +32,7 @@ data:
         providers:
           maxmind:
             database_path: /geoip/{{ .Values.geoip.databaseFile }}
+      # 移除不需要的 geo 欄位
       attributes/cleanup-geo:
         actions:
           - key: geo.continent_code
@@ -49,14 +52,21 @@ data:
         check_interval: 1s
         limit_mib: {{ .Values.memoryLimiter.limitMib }}
         spike_limit_mib: {{ .Values.memoryLimiter.spikeLimitMib }}
+      # 丟棄時間戳超過「當下 + 1h」的資料。來源是 client 端時鐘錯誤送出的未來
+      # 時間戳，會在 ClickHouse 產生 TTL 永遠清不掉的不死分區、並污染 dashboard/MV。
+      # traces 的 start 和 end 都要擋：end 在未來會讓 duration 變成數十年，拉爛 p99 與 service map。
       filter/drop-future:
         error_mode: ignore
         traces:
           span:
-            - 'start_time_unix_nano > UnixNano(Now()) + {{ .Values.futureTimestampGuard.toleranceNano }}'
+            - 'start_time_unix_nano > UnixNano(Now()) + {{ int64 .Values.futureTimestampGuard.toleranceNano }}'
+            - 'end_time_unix_nano > UnixNano(Now()) + {{ int64 .Values.futureTimestampGuard.toleranceNano }}'
         logs:
           log_record:
-            - 'time_unix_nano > UnixNano(Now()) + {{ .Values.futureTimestampGuard.toleranceNano }}'
+            - 'time_unix_nano > UnixNano(Now()) + {{ int64 .Values.futureTimestampGuard.toleranceNano }}'
+        metrics:
+          datapoint:
+            - 'time_unix_nano > UnixNano(Now()) + {{ int64 .Values.futureTimestampGuard.toleranceNano }}'
     exporters:
       kafka/traces:
         brokers:
@@ -67,7 +77,7 @@ data:
         encoding: otlp_proto
         producer:
           compression: {{ .Values.kafka.producer.compression }}
-          max_message_bytes: {{ .Values.kafka.producer.maxMessageBytes }}
+          max_message_bytes: {{ int64 .Values.kafka.producer.maxMessageBytes }}
       kafka/logs:
         brokers:
           {{- range .Values.kafka.brokers }}
@@ -76,7 +86,7 @@ data:
         topic: {{ .Values.kafka.topics.logs }}
         encoding: otlp_proto
         producer:
-          max_message_bytes: {{ .Values.kafka.producer.maxMessageBytes }}
+          max_message_bytes: {{ int64 .Values.kafka.producer.maxMessageBytes }}
       kafka/metrics:
         brokers:
           {{- range .Values.kafka.brokers }}
@@ -85,7 +95,7 @@ data:
         topic: {{ .Values.kafka.topics.metrics }}
         encoding: otlp_proto
         producer:
-          max_message_bytes: {{ .Values.kafka.producer.maxMessageBytes }}
+          max_message_bytes: {{ int64 .Values.kafka.producer.maxMessageBytes }}
     extensions:
       health_check:
         endpoint: 0.0.0.0:13133
@@ -102,5 +112,5 @@ data:
           exporters: [kafka/logs]
         metrics:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, filter/drop-future, batch]
           exporters: [kafka/metrics]

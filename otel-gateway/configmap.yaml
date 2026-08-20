@@ -52,13 +52,20 @@ data:
         check_interval: 1s
         limit_mib: 1800
         spike_limit_mib: 400
+      # 丟棄時間戳超過「當下 + 1h」的資料。來源是 client 端時鐘錯誤送出的未來
+      # 時間戳，會在 ClickHouse 產生 TTL 永遠清不掉的不死分區、並污染 dashboard/MV。
+      # traces 的 start 和 end 都要擋：end 在未來會讓 duration 變成數十年，拉爛 p99 與 service map。
       filter/drop-future:
         error_mode: ignore
         traces:
           span:
             - 'start_time_unix_nano > UnixNano(Now()) + 3600000000000'
+            - 'end_time_unix_nano > UnixNano(Now()) + 3600000000000'
         logs:
           log_record:
+            - 'time_unix_nano > UnixNano(Now()) + 3600000000000'
+        metrics:
+          datapoint:
             - 'time_unix_nano > UnixNano(Now()) + 3600000000000'
     exporters:
       kafka/traces:
@@ -74,7 +81,7 @@ data:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
         topic: signoz-logs-v1
         encoding: otlp_proto
-        producer: 
+        producer:
           max_message_bytes: 5242880
       kafka/metrics:
         brokers:
@@ -99,5 +106,5 @@ data:
           exporters: [kafka/logs]
         metrics:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, filter/drop-future, batch]
           exporters: [kafka/metrics]
