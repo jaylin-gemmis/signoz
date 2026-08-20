@@ -11,7 +11,7 @@ dictionary:
   refreshSeconds: 86400
 
 # MV TTL
-ttlDays: 15
+ttlDays: 90
 
 # Duration filter (nanos) - 15 minutes
 maxDurationNano: 900000000000

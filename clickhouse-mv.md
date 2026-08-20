@@ -118,7 +118,12 @@ DROP TABLE IF EXISTS signoz_traces.spin_stats_5m ON CLUSTER 'cluster';
 
 ---
 
-## MV 2: stage_stats_5m — 載入階段 Avg / P50 / P95 / P99
+## MV 2: stage_stats_5m — 載入階段 Avg / P50 / P90 / P95 / P99
+
+> **2026-08-13 語意修正（v2）**：原版 quantile 取 `game.stage_duration_ms`（僅與前一 funnel 事件的差值），
+> 造成 init_to_startable p50 顯示 246ms、實際 span 區間為 7.9s（32 倍誤差）。
+> 現改為 `durationNano`（實際 span 區間，同 MV 3/4），並新增 p90、900s 離群上限、TTL 15→90 天。
+> 舊資料語意錯誤不保留：升級 = DROP 舊表重建 + 30 天回填（見下）。
 
 用途：Table 顯示各 stage 的平均及 P50/P95/P99 延遲，含國家/營運商篩選
 
@@ -136,13 +141,14 @@ CREATE TABLE IF NOT EXISTS signoz_traces.stage_stats_5m ON CLUSTER 'cluster' (
     region_name LowCardinality(String),
     avg_duration AggregateFunction(avg, Float64),
     duration_p50 AggregateFunction(quantile(0.50), Float64),
+    duration_p90 AggregateFunction(quantile(0.90), Float64),
     duration_p95 AggregateFunction(quantile(0.95), Float64),
     duration_p99 AggregateFunction(quantile(0.99), Float64),
     cnt AggregateFunction(count)
 ) ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
 PARTITION BY toDate(time_bucket)
 ORDER BY (environment, service_name, stage, operator_id, country_iso_code, region_name, time_bucket)
-TTL time_bucket + INTERVAL 15 DAY;
+TTL time_bucket + INTERVAL 90 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS signoz_traces.stage_stats_mv ON CLUSTER 'cluster'
 TO signoz_traces.stage_stats_5m
@@ -154,24 +160,24 @@ AS SELECT
     attributes_string['game.operator_id'] AS operator_id,
     attributes_string['geo.country_iso_code'] AS country_iso_code,
     attributes_string['geo.region_name'] AS region_name,
-    avgState(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS avg_duration,
-    quantileState(0.50)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p50,
-    quantileState(0.95)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p95,
-    quantileState(0.99)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p99,
+    avgState(CAST(durationNano / 1000000, 'Float64')) AS avg_duration,
+    quantileState(0.50)(CAST(durationNano / 1000000, 'Float64')) AS duration_p50,
+    quantileState(0.90)(CAST(durationNano / 1000000, 'Float64')) AS duration_p90,
+    quantileState(0.95)(CAST(durationNano / 1000000, 'Float64')) AS duration_p95,
+    quantileState(0.99)(CAST(durationNano / 1000000, 'Float64')) AS duration_p99,
     countState() AS cnt
 FROM signoz_traces.signoz_index_v3
 WHERE attributes_string['game.stage'] IN (
     'login_flow', 'init_to_login', 'login_start_to_login_end',
-    'resource_flow', 'init_to_startable', 'startable_to_downloaded'
+    'resource_flow', 'init_to_startable', 'init_to_playable', 'startable_to_downloaded'
 )
-AND if(attributes_number['game.stage_duration_ms'] > 0,
-       attributes_number['game.stage_duration_ms'],
-       durationNano / 1000000) > 0
+AND durationNano > 0
+    AND durationNano < 900000000000  -- 15 分鐘上限，排除卡死頁面污染 p99
 GROUP BY time_bucket, environment, service_name, stage, operator_id, country_iso_code, region_name;
 "
 ```
 
-### 回填 5 天歷史資料
+### 回填 30 天歷史資料
 
 ```bash
 kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --query "
@@ -184,23 +190,31 @@ SELECT
     attributes_string['game.operator_id'] AS operator_id,
     attributes_string['geo.country_iso_code'] AS country_iso_code,
     attributes_string['geo.region_name'] AS region_name,
-    avgState(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS avg_duration,
-    quantileState(0.50)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p50,
-    quantileState(0.95)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p95,
-    quantileState(0.99)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p99,
+    avgState(CAST(durationNano / 1000000, 'Float64')) AS avg_duration,
+    quantileState(0.50)(CAST(durationNano / 1000000, 'Float64')) AS duration_p50,
+    quantileState(0.90)(CAST(durationNano / 1000000, 'Float64')) AS duration_p90,
+    quantileState(0.95)(CAST(durationNano / 1000000, 'Float64')) AS duration_p95,
+    quantileState(0.99)(CAST(durationNano / 1000000, 'Float64')) AS duration_p99,
     countState() AS cnt
 FROM signoz_traces.signoz_index_v3
 WHERE attributes_string['game.stage'] IN (
     'login_flow', 'init_to_login', 'login_start_to_login_end',
-    'resource_flow', 'init_to_startable', 'startable_to_downloaded'
+    'resource_flow', 'init_to_startable', 'init_to_playable', 'startable_to_downloaded'
 )
-AND if(attributes_number['game.stage_duration_ms'] > 0,
-       attributes_number['game.stage_duration_ms'],
-       durationNano / 1000000) > 0
-AND timestamp >= now() - INTERVAL 5 DAY
+AND durationNano > 0
+    AND durationNano < 900000000000  -- 15 分鐘上限，排除卡死頁面污染 p99
+AND timestamp >= now() - INTERVAL 30 DAY
+AND timestamp < (SELECT metadata_modification_time FROM system.tables WHERE database = 'signoz_traces' AND name = 'stage_stats_mv')
+-- ↑ 以 MV 建立時刻為分界防止與 MV 已寫入資料重疊。切勿改用 min(time_bucket)：
+-- 行動端會補送數小時前的舊 span，MV 一建立就會寫進舊桶，把 min 拉到過去、回填被攔腰截斷
+-- （2026-08-13 user_stats 踩雷：11 小時洞）。晚到 span 若在建 MV 後、回填掃描前入庫會被計兩次：
+-- uniq/quantile 狀態合併天然去重不受影響，僅 cnt 極小重複，可忽略。
 GROUP BY time_bucket, environment, service_name, stage, operator_id, country_iso_code, region_name
 "
 ```
+
+> 注意：超過熱資料窗（7 天）的回填會從 S3 讀取，跑數分鐘屬正常。
+> 邊界桶（MV 建立當下的 5 分鐘桶）只含建立後的 span，最多低估 5 分鐘資料，可忽略。
 
 ### SigNoz Dashboard Query — Table
 
@@ -287,7 +301,7 @@ AS SELECT
     countState() AS cnt
 FROM signoz_traces.signoz_index_v3
 WHERE name IN ('login_flow', 'init_to_login', 'login_start_to_login_end',
-               'resource_flow', 'init_to_startable', 'startable_to_downloaded')
+               'resource_flow', 'init_to_startable', 'init_to_playable', 'startable_to_downloaded')
 AND durationNano > 0
 AND durationNano < 900000000000
 GROUP BY time_bucket, environment, service_name, stage, operator_id, country_iso_code, region_name;
@@ -311,7 +325,7 @@ SELECT
     countState() AS cnt
 FROM signoz_traces.signoz_index_v3
 WHERE name IN ('login_flow', 'init_to_login', 'login_start_to_login_end',
-               'resource_flow', 'init_to_startable', 'startable_to_downloaded')
+               'resource_flow', 'init_to_startable', 'init_to_playable', 'startable_to_downloaded')
 AND durationNano > 0
 AND durationNano < 900000000000
 AND timestamp >= now() - INTERVAL 5 DAY
@@ -473,7 +487,12 @@ DROP TABLE IF EXISTS signoz_traces.name_avg_duration_5m ON CLUSTER 'cluster';
 
 ---
 
-## MV 5: user_stats_5m — Unique Users 統計
+## MV 5: user_stats_5m — Unique Users / Members 統計
+
+> **2026-08-13 加欄（v2）**：原 `unique_users` 以 `game.session_id` 去重，實為「場次」口徑
+> （session_id 每次載入即更換，2h 實測比真人數膨脹 32%）。新增 `unique_members`：
+> `operator_id:member.id` 複合鍵（跨營運商 ID 空間隔離），登入前空 member.id 以 NULL 排除；boot_* span 帶 member 但無 operator_id，故 operator 空值也須排除（否則同人裂成兩鍵、人數翻倍，2026-08-13 實測踩雷）。
+> 兩口徑並存：members=人數、users(sessions)=場次。TTL 15→90 天。
 
 用途：Daily Unique Users / by Country / Trend
 使用 `uniqState` / `uniqMerge` 預聚合，跨時間桶自動去重（HyperLogLog 近似，誤差 ~1-2%）
@@ -490,11 +509,12 @@ CREATE TABLE IF NOT EXISTS signoz_traces.user_stats_5m ON CLUSTER 'cluster' (
     country_iso_code LowCardinality(String),
     region_name LowCardinality(String),
     unique_users AggregateFunction(uniq, String),
+    unique_members AggregateFunction(uniq, Nullable(String)),
     cnt AggregateFunction(count)
 ) ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
 PARTITION BY toDate(time_bucket)
 ORDER BY (environment, service_name, operator_id, country_iso_code, region_name, time_bucket)
-TTL time_bucket + INTERVAL 15 DAY;
+TTL time_bucket + INTERVAL 90 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS signoz_traces.user_stats_mv ON CLUSTER 'cluster'
 TO signoz_traces.user_stats_5m
@@ -506,6 +526,7 @@ AS SELECT
     attributes_string['geo.country_iso_code'] AS country_iso_code,
     attributes_string['geo.region_name'] AS region_name,
     uniqState(attributes_string['game.session_id']) AS unique_users,
+    uniqState(if(attributes_string['member.id'] != '' AND attributes_string['game.operator_id'] != '', concat(attributes_string['game.operator_id'], ':', attributes_string['member.id']), NULL)) AS unique_members,
     countState() AS cnt
 FROM signoz_traces.signoz_index_v3
 WHERE name != 'create_url'
@@ -514,7 +535,7 @@ GROUP BY time_bucket, environment, service_name, operator_id, country_iso_code, 
 "
 ```
 
-### 回填 5 天歷史資料
+### 回填 30 天歷史資料
 
 ```bash
 kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --query "
@@ -527,11 +548,17 @@ SELECT
     attributes_string['geo.country_iso_code'] AS country_iso_code,
     attributes_string['geo.region_name'] AS region_name,
     uniqState(attributes_string['game.session_id']) AS unique_users,
+    uniqState(if(attributes_string['member.id'] != '' AND attributes_string['game.operator_id'] != '', concat(attributes_string['game.operator_id'], ':', attributes_string['member.id']), NULL)) AS unique_members,
     countState() AS cnt
 FROM signoz_traces.signoz_index_v3
 WHERE name != 'create_url'
 AND attributes_string['game.session_id'] != ''
-AND timestamp >= now() - INTERVAL 5 DAY
+AND timestamp >= now() - INTERVAL 30 DAY
+AND timestamp < (SELECT metadata_modification_time FROM system.tables WHERE database = 'signoz_traces' AND name = 'user_stats_mv')
+-- ↑ 以 MV 建立時刻為分界防止與 MV 已寫入資料重疊。切勿改用 min(time_bucket)：
+-- 行動端會補送數小時前的舊 span，MV 一建立就會寫進舊桶，把 min 拉到過去、回填被攔腰截斷
+-- （2026-08-13 user_stats 踩雷：11 小時洞）。晚到 span 若在建 MV 後、回填掃描前入庫會被計兩次：
+-- uniq/quantile 狀態合併天然去重不受影響，僅 cnt 極小重複，可忽略。
 GROUP BY time_bucket, environment, service_name, operator_id, country_iso_code, region_name
 "
 ```
@@ -763,5 +790,127 @@ ORDER BY table
 kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --query "
 SELECT name, value FROM system.metrics
 WHERE name IN ('NonAbortedMergeFailures', 'TotalMergeFailures', 'Merge')
+"
+```
+
+---
+
+## MV 6: session_funnel_5m — Session 里程碑漏斗
+
+用途：Session Funnel 表 — 進站 → 可玩(startable) → 登入完成 → 首次下注(spin) 的達成數與流失率。
+**里程碑按依附關係排序，非時間順序**：EarlyLogin 讓登入與資源下載平行，但「session 最終有沒有達成某里程碑」
+是集合成員資格，與時間重疊無關。讀圖注意：選取範圍尾端的 session 可能尚未走完漏斗（例如剛進站還沒 spin），
+短窗（<1h）末端有天然低估，看整天以上最準。
+注意：cnt 欄在 2026-08-13 以前的桶曾因回填重跑而重複計數（uniq 欄不受影響），此欄目前無消費者，如未來要用請先重灌。
+s_playable 依 `game.login_done`（tracing-api 2026-08-13 起於 startable span 附加登入狀態快照）=「按鈕亮起且登入已完成」，
+排除假進度計時器觸發的殭屍 session；同樣只從 utils 部署日起累計。
+s_spin2~s_spin10 依 `spin.seq`（tracing-api 2026-08-13 起自計序號，base 端上限 10 轉）去重，
+**只從 utils 部署日起累計**——歷史 spin span 無 seq，回填無法重建（要重建需 per-session 排序，30 天 ≈ 7 億 span，不值得）。
+
+### 建表 + MV
+
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --multiquery --query "
+CREATE TABLE IF NOT EXISTS signoz_traces.session_funnel_5m ON CLUSTER 'cluster' (
+    time_bucket DateTime,
+    environment LowCardinality(String),
+    service_name LowCardinality(String),
+    operator_id LowCardinality(String),
+    country_iso_code LowCardinality(String),
+    region_name LowCardinality(String),
+    s_arrived AggregateFunction(uniq, String),
+    s_startable AggregateFunction(uniq, Nullable(String)),
+    s_playable AggregateFunction(uniq, Nullable(String)),
+    s_login AggregateFunction(uniq, Nullable(String)),
+    s_spin AggregateFunction(uniq, Nullable(String)),
+    s_spin2 AggregateFunction(uniq, Nullable(String)),
+    s_spin3 AggregateFunction(uniq, Nullable(String)),
+    s_spin4 AggregateFunction(uniq, Nullable(String)),
+    s_spin5 AggregateFunction(uniq, Nullable(String)),
+    s_spin6 AggregateFunction(uniq, Nullable(String)),
+    s_spin7 AggregateFunction(uniq, Nullable(String)),
+    s_spin8 AggregateFunction(uniq, Nullable(String)),
+    s_spin9 AggregateFunction(uniq, Nullable(String)),
+    s_spin10 AggregateFunction(uniq, Nullable(String)),
+    cnt AggregateFunction(count)
+) ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
+PARTITION BY toDate(time_bucket)
+ORDER BY (environment, service_name, operator_id, country_iso_code, region_name, time_bucket)
+TTL time_bucket + INTERVAL 90 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS signoz_traces.session_funnel_mv ON CLUSTER 'cluster'
+TO signoz_traces.session_funnel_5m
+AS SELECT
+    toStartOfFiveMinutes(timestamp) AS time_bucket,
+    resources_string['deployment.environment'] AS environment,
+    serviceName AS service_name,
+    attributes_string['game.operator_id'] AS operator_id,
+    attributes_string['geo.country_iso_code'] AS country_iso_code,
+    attributes_string['geo.region_name'] AS region_name,
+    uniqState(attributes_string['game.session_id']) AS s_arrived,
+    uniqState(if(name = 'init_to_startable', attributes_string['game.session_id'], NULL)) AS s_startable,
+    uniqState(if(name = 'init_to_startable' AND attributes_bool['game.login_done'], attributes_string['game.session_id'], NULL)) AS s_playable,
+    uniqState(if(name = 'login_start_to_login_end', attributes_string['game.session_id'], NULL)) AS s_login,
+    uniqState(if(name = 'spin', attributes_string['game.session_id'], NULL)) AS s_spin,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 2, attributes_string['game.session_id'], NULL)) AS s_spin2,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 3, attributes_string['game.session_id'], NULL)) AS s_spin3,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 4, attributes_string['game.session_id'], NULL)) AS s_spin4,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 5, attributes_string['game.session_id'], NULL)) AS s_spin5,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 6, attributes_string['game.session_id'], NULL)) AS s_spin6,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 7, attributes_string['game.session_id'], NULL)) AS s_spin7,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 8, attributes_string['game.session_id'], NULL)) AS s_spin8,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 9, attributes_string['game.session_id'], NULL)) AS s_spin9,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 10, attributes_string['game.session_id'], NULL)) AS s_spin10,
+    countState() AS cnt
+FROM signoz_traces.signoz_index_v3
+WHERE attributes_string['game.session_id'] != ''
+AND name IN ('create_url_to_init', 'init_to_login', 'login_flow', 'login_start_to_login_end', 'init_to_startable', 'spin')
+GROUP BY time_bucket, environment, service_name, operator_id, country_iso_code, region_name;
+"
+```
+
+### 回填 30 天歷史資料
+
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --query "
+INSERT INTO signoz_traces.session_funnel_5m
+SELECT
+    toStartOfFiveMinutes(timestamp) AS time_bucket,
+    resources_string['deployment.environment'] AS environment,
+    serviceName AS service_name,
+    attributes_string['game.operator_id'] AS operator_id,
+    attributes_string['geo.country_iso_code'] AS country_iso_code,
+    attributes_string['geo.region_name'] AS region_name,
+    uniqState(attributes_string['game.session_id']) AS s_arrived,
+    uniqState(if(name = 'init_to_startable', attributes_string['game.session_id'], NULL)) AS s_startable,
+    uniqState(if(name = 'init_to_startable' AND attributes_bool['game.login_done'], attributes_string['game.session_id'], NULL)) AS s_playable,
+    uniqState(if(name = 'login_start_to_login_end', attributes_string['game.session_id'], NULL)) AS s_login,
+    uniqState(if(name = 'spin', attributes_string['game.session_id'], NULL)) AS s_spin,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 2, attributes_string['game.session_id'], NULL)) AS s_spin2,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 3, attributes_string['game.session_id'], NULL)) AS s_spin3,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 4, attributes_string['game.session_id'], NULL)) AS s_spin4,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 5, attributes_string['game.session_id'], NULL)) AS s_spin5,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 6, attributes_string['game.session_id'], NULL)) AS s_spin6,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 7, attributes_string['game.session_id'], NULL)) AS s_spin7,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 8, attributes_string['game.session_id'], NULL)) AS s_spin8,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 9, attributes_string['game.session_id'], NULL)) AS s_spin9,
+    uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 10, attributes_string['game.session_id'], NULL)) AS s_spin10,
+    countState() AS cnt
+FROM signoz_traces.signoz_index_v3
+WHERE attributes_string['game.session_id'] != ''
+AND name IN ('create_url_to_init', 'init_to_login', 'login_flow', 'login_start_to_login_end', 'init_to_startable', 'spin')
+AND timestamp >= now() - INTERVAL 30 DAY
+AND timestamp < (SELECT metadata_modification_time FROM system.tables WHERE database = 'signoz_traces' AND name = 'session_funnel_mv')
+-- ↑ 以 MV 建立時刻為分界，勿改用 min(time_bucket)（晚到 span 會把 min 拉到過去、回填被截斷）
+GROUP BY time_bucket, environment, service_name, operator_id, country_iso_code, region_name
+"
+```
+
+### 刪除
+
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --multiquery --query "
+DROP TABLE IF EXISTS signoz_traces.session_funnel_mv ON CLUSTER 'cluster' SYNC;
+DROP TABLE IF EXISTS signoz_traces.session_funnel_5m ON CLUSTER 'cluster' SYNC;
 "
 ```

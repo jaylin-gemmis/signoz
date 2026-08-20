@@ -48,6 +48,7 @@ data:
         region_name LowCardinality(String),
         avg_duration AggregateFunction(avg, Float64),
         duration_p50 AggregateFunction(quantile(0.50), Float64),
+        duration_p90 AggregateFunction(quantile(0.90), Float64),
         duration_p95 AggregateFunction(quantile(0.95), Float64),
         duration_p99 AggregateFunction(quantile(0.99), Float64),
         cnt AggregateFunction(count)
@@ -66,19 +67,19 @@ data:
         attributes_string['game.operator_id'] AS operator_id,
         attributes_string['geo.country_iso_code'] AS country_iso_code,
         attributes_string['geo.region_name'] AS region_name,
-        avgState(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS avg_duration,
-        quantileState(0.50)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p50,
-        quantileState(0.95)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p95,
-        quantileState(0.99)(if(attributes_number['game.stage_duration_ms'] > 0, attributes_number['game.stage_duration_ms'], durationNano / 1000000)) AS duration_p99,
+        avgState(CAST(durationNano / 1000000, 'Float64')) AS avg_duration,
+        quantileState(0.50)(CAST(durationNano / 1000000, 'Float64')) AS duration_p50,
+        quantileState(0.90)(CAST(durationNano / 1000000, 'Float64')) AS duration_p90,
+        quantileState(0.95)(CAST(durationNano / 1000000, 'Float64')) AS duration_p95,
+        quantileState(0.99)(CAST(durationNano / 1000000, 'Float64')) AS duration_p99,
         countState() AS cnt
     FROM {{ .Values.clickhouse.database }}.signoz_index_v3
     WHERE attributes_string['game.stage'] IN (
         'login_flow', 'init_to_login', 'login_start_to_login_end',
-        'resource_flow', 'init_to_startable', 'startable_to_downloaded'
+        'resource_flow', 'init_to_startable', 'init_to_playable', 'startable_to_downloaded'
     )
-    AND if(attributes_number['game.stage_duration_ms'] > 0,
-           attributes_number['game.stage_duration_ms'],
-           durationNano / 1000000) > 0
+    AND durationNano > 0
+        AND durationNano < 900000000000  -- 15 分鐘上限，排除卡死頁面污染 p99
     GROUP BY time_bucket, environment, service_name, stage, operator_id, country_iso_code, region_name;
 
     -- MV 3: stage_avg_5m (uses durationNano)
@@ -111,7 +112,7 @@ data:
         countState() AS cnt
     FROM {{ .Values.clickhouse.database }}.signoz_index_v3
     WHERE name IN ('login_flow', 'init_to_login', 'login_start_to_login_end',
-                   'resource_flow', 'init_to_startable', 'startable_to_downloaded')
+                   'resource_flow', 'init_to_startable', 'init_to_playable', 'startable_to_downloaded')
     AND durationNano > 0
     AND durationNano < {{ .Values.maxDurationNano }}
     GROUP BY time_bucket, environment, service_name, stage, operator_id, country_iso_code, region_name;
@@ -161,6 +162,7 @@ data:
         country_iso_code LowCardinality(String),
         region_name LowCardinality(String),
         unique_users AggregateFunction(uniq, String),
+        unique_members AggregateFunction(uniq, Nullable(String)),
         cnt AggregateFunction(count)
     ) ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
     PARTITION BY toDate(time_bucket)
@@ -177,6 +179,7 @@ data:
         attributes_string['geo.country_iso_code'] AS country_iso_code,
         attributes_string['geo.region_name'] AS region_name,
         uniqState(attributes_string['game.session_id']) AS unique_users,
+        uniqState(if(attributes_string['member.id'] != '' AND attributes_string['game.operator_id'] != '', concat(attributes_string['game.operator_id'], ':', attributes_string['member.id']), NULL)) AS unique_members,
         countState() AS cnt
     FROM {{ .Values.clickhouse.database }}.signoz_index_v3
     WHERE name != 'create_url'
@@ -196,3 +199,60 @@ data:
     ))
     LAYOUT(COMPLEX_KEY_HASHED())
     LIFETIME({{ .Values.dictionary.refreshSeconds }});
+
+    -- MV 6: session_funnel_5m
+    CREATE TABLE IF NOT EXISTS {{ .Values.clickhouse.database }}.session_funnel_5m ON CLUSTER '{{ .Values.clickhouse.cluster }}' (
+        time_bucket DateTime,
+        environment LowCardinality(String),
+        service_name LowCardinality(String),
+        operator_id LowCardinality(String),
+        country_iso_code LowCardinality(String),
+        region_name LowCardinality(String),
+        s_arrived AggregateFunction(uniq, String),
+        s_startable AggregateFunction(uniq, Nullable(String)),
+        s_playable AggregateFunction(uniq, Nullable(String)),
+        s_login AggregateFunction(uniq, Nullable(String)),
+        s_spin AggregateFunction(uniq, Nullable(String)),
+        s_spin2 AggregateFunction(uniq, Nullable(String)),
+        s_spin3 AggregateFunction(uniq, Nullable(String)),
+        s_spin4 AggregateFunction(uniq, Nullable(String)),
+        s_spin5 AggregateFunction(uniq, Nullable(String)),
+        s_spin6 AggregateFunction(uniq, Nullable(String)),
+        s_spin7 AggregateFunction(uniq, Nullable(String)),
+        s_spin8 AggregateFunction(uniq, Nullable(String)),
+        s_spin9 AggregateFunction(uniq, Nullable(String)),
+        s_spin10 AggregateFunction(uniq, Nullable(String)),
+        cnt AggregateFunction(count)
+    ) ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
+    PARTITION BY toDate(time_bucket)
+    ORDER BY (environment, service_name, operator_id, country_iso_code, region_name, time_bucket)
+    TTL time_bucket + INTERVAL {{ .Values.ttlDays }} DAY;
+
+    CREATE MATERIALIZED VIEW IF NOT EXISTS {{ .Values.clickhouse.database }}.session_funnel_mv ON CLUSTER '{{ .Values.clickhouse.cluster }}'
+    TO {{ .Values.clickhouse.database }}.session_funnel_5m
+    AS SELECT
+        toStartOfFiveMinutes(timestamp) AS time_bucket,
+        resources_string['deployment.environment'] AS environment,
+        serviceName AS service_name,
+        attributes_string['game.operator_id'] AS operator_id,
+        attributes_string['geo.country_iso_code'] AS country_iso_code,
+        attributes_string['geo.region_name'] AS region_name,
+        uniqState(attributes_string['game.session_id']) AS s_arrived,
+        uniqState(if(name = 'init_to_startable', attributes_string['game.session_id'], NULL)) AS s_startable,
+        uniqState(if(name = 'init_to_startable' AND attributes_bool['game.login_done'], attributes_string['game.session_id'], NULL)) AS s_playable,
+        uniqState(if(name = 'login_start_to_login_end', attributes_string['game.session_id'], NULL)) AS s_login,
+        uniqState(if(name = 'spin', attributes_string['game.session_id'], NULL)) AS s_spin,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 2, attributes_string['game.session_id'], NULL)) AS s_spin2,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 3, attributes_string['game.session_id'], NULL)) AS s_spin3,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 4, attributes_string['game.session_id'], NULL)) AS s_spin4,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 5, attributes_string['game.session_id'], NULL)) AS s_spin5,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 6, attributes_string['game.session_id'], NULL)) AS s_spin6,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 7, attributes_string['game.session_id'], NULL)) AS s_spin7,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 8, attributes_string['game.session_id'], NULL)) AS s_spin8,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 9, attributes_string['game.session_id'], NULL)) AS s_spin9,
+        uniqState(if(name = 'spin' AND attributes_number['spin.seq'] = 10, attributes_string['game.session_id'], NULL)) AS s_spin10,
+        countState() AS cnt
+    FROM {{ .Values.clickhouse.database }}.signoz_index_v3
+    WHERE attributes_string['game.session_id'] != ''
+    AND name IN ('create_url_to_init', 'init_to_login', 'login_flow', 'login_start_to_login_end', 'init_to_startable', 'spin')
+    GROUP BY time_bucket, environment, service_name, operator_id, country_iso_code, region_name;
