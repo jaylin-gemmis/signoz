@@ -914,3 +914,73 @@ DROP TABLE IF EXISTS signoz_traces.session_funnel_mv ON CLUSTER 'cluster' SYNC;
 DROP TABLE IF EXISTS signoz_traces.session_funnel_5m ON CLUSTER 'cluster' SYNC;
 "
 ```
+
+---
+
+## Retention 管理：signoz_index_v3 熱窗口 3 天／總保留 30 天（2026-08-25 定案）
+
+raw trace 主表的分層保留：本地 3 天 → 搬 S3（volume `s3`／disk `s3_cold`）放到滿 30 天刪除。
+背景：PVC 294GB 曾用到 160GB，每日 partition ~15GB，7 天熱窗口是大頭；查詢紀律本來就是
+「長期趨勢走 MV、raw 只查近期」，3 天熱窗口對日常驗屍無感。
+
+### 兩條鐵律（違反任一條就是重演 2026-08 的 S3 事故）
+
+1. **`MODIFY TTL` 是整組覆蓋，不是改其中一條**——move 與 delete 必須在同一句 ALTER 裡重述。
+   前科：S3 搬遷時 TTL 只壓了一半，冷資料被殘留的舊刪除線秒清。
+2. **SigNoz UI 的 retention 設定頁視為唯讀**——UI 存檔會用它記的值重蓋整組 TTL，
+   手工 DDL 會被無聲覆蓋。任何保留期調整一律走 DDL 並更新本文件。
+
+### 已執行的 ALTER
+
+```bash
+kubectl exec -n signoz chi-signoz-cluster-0-0-0 -- clickhouse-client --query "
+ALTER TABLE signoz_traces.signoz_index_v3 ON CLUSTER cluster
+MODIFY TTL
+  toDateTime(timestamp) + toIntervalSecond(2592000),
+  toDateTime(timestamp) + toIntervalSecond(259200) TO VOLUME 's3'
+SETTINGS materialize_ttl_after_modify = 0"
+```
+
+- `2592000` 秒 = 30 天刪除（原值不動）；`259200` 秒 = 3 天搬 S3（原為 604800 = 7 天）
+- `materialize_ttl_after_modify = 0`：不觸發全表重寫；既有 parts 照舊排程搬、
+  新 parts 按 3 天走，約 4 天完全收斂，期間磁碟漸進釋放（110GB → ~45-50GB）
+
+### 驗證（改完立跑，兩個 replica 都要看）
+
+```bash
+for pod in chi-signoz-cluster-0-0-0 chi-signoz-cluster-0-1-0; do
+  echo "=== $pod"
+  kubectl exec -n signoz $pod -- clickhouse-client --query \
+    "SELECT engine_full FROM system.tables WHERE database='signoz_traces' AND name='signoz_index_v3' FORMAT TSVRaw" \
+    | grep -oE "toIntervalSecond\(2592000\)|toIntervalSecond\(259200\) TO VOLUME '[^']*'"
+done
+```
+
+兩台都必須同時出現 `2592000`（刪除線）與 `259200 TO VOLUME 's3'`（搬家線），少一條立即修復。
+
+### 收斂進度觀察（partition × disk）
+
+```bash
+kubectl exec -n signoz chi-signoz-cluster-0-0-0 -- clickhouse-client --query "
+SELECT partition, disk_name, formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active AND database = 'signoz_traces' AND table = 'signoz_index_v3'
+GROUP BY partition, disk_name ORDER BY partition DESC
+FORMAT PrettyCompact"
+```
+
+正常狀態：`default` 只有最近 3~4 顆 partition，其餘在 `s3_cold`。
+
+### 重建與升版
+
+- **叢集重建**：`signoz_index_v3` 由 SigNoz 自己的 migration 建立，預設 TTL 不是 3 天——
+  `clickhouse-init-chart` 的 init.sql 已含本 ALTER（post-install/post-upgrade 自動補、冪等），
+  重建後裝完該 chart 即恢復。
+- **SigNoz 升版後**：migration 通常不動既有 TTL，但不保證——升版 checklist 加一項：跑上面的驗證指令。
+
+### 附帶：system.* 內部日誌表 TTL（2026-08-25 一併處理）
+
+text_log／query_log 等 system 日誌表無預設 TTL 會無限長大（曾吃到 15GB/台）。已對兩個 replica
+各自 truncate ＋ `ALTER TABLE system.<t> MODIFY TTL event_date + INTERVAL 7 DAY`
+（system 表不走複製，**必須每台各跑**）。注意：CH 升版若重建這些表，TTL 會歸零，
+治本是把 `<ttl>` 寫進 CHI 的 config——尚未做，升版後記得重驗。
