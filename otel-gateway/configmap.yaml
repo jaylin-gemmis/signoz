@@ -18,9 +18,16 @@ data:
               allowed_origins: ["*"]
             include_metadata: true
     processors:
-      # 從 HAProxy/CloudFlare header 提取真實 client IP
+      # 從 CDN 蓋上的 header 取真實 client IP。insert 語意：依序嘗試，抓到就不再覆寫，
+      # 所以 CDN 在 BytePlus / CloudFlare 之間切換時 GeoIP 不會斷。
+      # 注意：只有「當前在前面的 CDN」的 header 可信；另一個 CDN 的同名 header 會被原樣放行，
+      # client 可自帶偽造值（影響國家分佈的資料品質，非安全問題）。
+      # 不用 X-Forwarded-For / X-Real-IP：經 BytePlus 回源後只剩節點 IP（2026-09-09 實測）。
       attributes/extract-ip:
         actions:
+          - key: client.address
+            from_context: by-connecting-ip
+            action: insert
           - key: client.address
             from_context: cf-connecting-ip
             action: insert

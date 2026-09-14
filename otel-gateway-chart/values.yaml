@@ -35,8 +35,12 @@ kafka:
     compression: lz4
     maxMessageBytes: 5242880
 
-# IP header from HAProxy
-clientIpHeader: cf-connecting-ip
+# 真實 client IP 的來源 header，依序嘗試（insert 語意：前一個抓到就不覆寫）。
+# 只放 CDN 自己蓋上的 header（只有當前在前面的那個 CDN 的值可信，另一個可被 client 偽造）。X-Forwarded-For / X-Real-IP 經 BytePlus 回源後
+# 只剩節點 IP（2026-09-09 實測），不可用。
+clientIpHeaders:
+  - by-connecting-ip   # BytePlus CDN（2026-08-26 起）
+  - cf-connecting-ip   # CloudFlare（切回時自動接上）
 
 # Memory limiter
 memoryLimiter:

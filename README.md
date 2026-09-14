@@ -147,6 +147,9 @@ kubectl rollout restart deployment/signoz-otel-collector -n signoz
 kubectl apply -f otel-gateway/configmap.yaml
 kubectl apply -f otel-gateway/deployment.yaml
 kubectl apply -f otel-gateway/service.yaml
+# ConfigMap 以 volume 掛載，collector 不會 hot-reload，且 deployment 沒有 checksum annotation：
+# 之後任何一次改 configmap 都必須跟著 restart 才會生效。
+kubectl rollout restart deployment/otel-gateway -n signoz
 ```
 
 ### Step 9: Deploy Ingress & Services
