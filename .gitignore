@@ -1,3 +1,4 @@
 ssl/*
 .DS_Store
-scripts/*
+scripts/*signoz/dashboards/
+check-dashboard-vars.sh
