@@ -915,6 +915,90 @@ DROP TABLE IF EXISTS signoz_traces.session_funnel_5m ON CLUSTER 'cluster' SYNC;
 "
 ```
 
+## MV 7: session_created_5m — 後端 create_url（Session Funnel 第 0 列）
+
+用途：Session Funnel 表最上面一列「00. 建立連結 (create_url)」，當 100% 基準；到「01. 進站 (init)」的差就是
+「營運商拿到 URL 但前端從未 init」的流失（2026-09-09 prod 近 6h 實測約 16%）。
+後端在 create_url span 帶的 `game.session_id` 就是塞進 URL 給前端沿用的那個，與前端 span 同一 ID 空間
+（6h 內 create_url 848k、create_url_to_init 713k、聯集 861k），所以能接成一條漏斗。
+
+設計取捨（為什麼不是在 session_funnel_5m 加欄位）：
+- create_url 由營運商伺服器呼叫，`geo.*` 是伺服器位置（100% SG）不是玩家，放進帶 geo 維度的表只會讓 Country/Region 篩選出負流失，所以獨立一張表、不存 geo。
+- 只放 uniq 狀態，沒有 cnt：回填與 MV 重疊、重跑都不會重複計數；既有 session_funnel_mv 一行不動，壞了 DROP 兩張表就還原。
+- 表格 SQL 用 `greatest(建立連結, 進站)` 當分母：歷史沒回填、或選了 Country/Region（本表不套這兩個篩選）時自動退回以進站為 100%：第 0 列的 % 變成「建立連結資料覆蓋率」（沒回填就是 0），第 1 列流失顯示 0，看到這個就是資料覆蓋問題不是玩家行為。
+- 注意 create_url 不等於玩家有點：大廳預產 URL、重試、機器人都算在第 0 列。
+
+### 建表 + MV
+
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --multiquery --query "
+CREATE TABLE IF NOT EXISTS signoz_traces.session_created_5m ON CLUSTER 'cluster' (
+    time_bucket DateTime,
+    environment LowCardinality(String),
+    service_name LowCardinality(String),
+    operator_id LowCardinality(String),
+    s_created AggregateFunction(uniq, String)
+) ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
+PARTITION BY toDate(time_bucket)
+ORDER BY (environment, service_name, operator_id, time_bucket)
+TTL time_bucket + INTERVAL 90 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS signoz_traces.session_created_mv ON CLUSTER 'cluster'
+TO signoz_traces.session_created_5m
+AS SELECT
+    toStartOfFiveMinutes(timestamp) AS time_bucket,
+    resources_string['deployment.environment'] AS environment,
+    serviceName AS service_name,
+    attributes_string['game.operator_id'] AS operator_id,
+    uniqState(attributes_string['game.session_id']) AS s_created
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'create_url' AND attributes_string['game.session_id'] != ''
+GROUP BY time_bucket, environment, service_name, operator_id;
+"
+```
+
+### 回填（一天一刀，先 3 天熱層再補 S3 冷層）
+
+```bash
+# 從今天往回 N 天；熱層 3 天每刀幾十秒，冷層（S3）每刀可能數分鐘，建議流量低谷跑
+for i in $(seq 0 29); do D=$(date -u -v-${i}d +%F 2>/dev/null || date -u -d "-${i} day" +%F); echo "== $D"
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --query "
+INSERT INTO signoz_traces.session_created_5m
+SELECT toStartOfFiveMinutes(timestamp) AS time_bucket,
+       resources_string['deployment.environment'] AS environment,
+       serviceName AS service_name,
+       attributes_string['game.operator_id'] AS operator_id,
+       uniqState(attributes_string['game.session_id']) AS s_created
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'create_url' AND attributes_string['game.session_id'] != ''
+  AND timestamp >= toDateTime('$D 00:00:00') AND timestamp < toDateTime('$D 00:00:00') + INTERVAL 1 DAY
+  AND ts_bucket_start >= toUnixTimestamp(toDateTime('$D 00:00:00')) - 1800
+  AND ts_bucket_start <  toUnixTimestamp(toDateTime('$D 00:00:00') + INTERVAL 1 DAY)
+  AND timestamp < (SELECT metadata_modification_time FROM system.tables WHERE database = 'signoz_traces' AND name = 'session_created_mv')
+GROUP BY time_bucket, environment, service_name, operator_id
+SETTINGS max_execution_time = 1800
+"; done
+```
+uniq 狀態重疊無害，即使某天重跑也不會重複計數（跟 MV 6 的 cnt 不同）。
+
+### 驗證
+
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --query "
+SELECT toDate(time_bucket) AS d, uniqMerge(s_created) AS created
+FROM signoz_traces.session_created_5m WHERE environment = 'prod' GROUP BY d ORDER BY d"
+# 對照：同日 session_funnel_5m 的 uniqMerge(s_arrived)，created 應略大於 arrived
+```
+
+### 刪除
+
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --host 127.0.0.1 --multiquery --query "
+DROP TABLE IF EXISTS signoz_traces.session_created_mv ON CLUSTER 'cluster' SYNC;
+DROP TABLE IF EXISTS signoz_traces.session_created_5m ON CLUSTER 'cluster' SYNC;
+"
+```
+
 ---
 
 ## Retention 管理：signoz_index_v3 熱窗口 3 天／總保留 30 天（2026-08-25 定案）

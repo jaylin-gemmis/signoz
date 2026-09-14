@@ -257,6 +257,32 @@ data:
     AND name IN ('create_url_to_init', 'init_to_login', 'login_flow', 'login_start_to_login_end', 'init_to_startable', 'spin')
     GROUP BY time_bucket, environment, service_name, operator_id, country_iso_code, region_name;
 
+    -- MV 7: session_created_5m — 後端 create_url 的 session 數，當 Session Funnel 第 0 列（100% 基準）
+    -- 只存 uniq 狀態、不存 geo：create_url 由營運商伺服器呼叫，geo 是伺服器位置（全 SG）不是玩家，存了只會誤導。
+    -- 純 uniq 讓回填與 MV 重疊也不會重複計數，比改 session_funnel_5m 加欄位安全（見 clickhouse-mv.md MV 7）。
+    CREATE TABLE IF NOT EXISTS {{ .Values.clickhouse.database }}.session_created_5m ON CLUSTER '{{ .Values.clickhouse.cluster }}' (
+        time_bucket DateTime,
+        environment LowCardinality(String),
+        service_name LowCardinality(String),
+        operator_id LowCardinality(String),
+        s_created AggregateFunction(uniq, String)
+    ) ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
+    PARTITION BY toDate(time_bucket)
+    ORDER BY (environment, service_name, operator_id, time_bucket)
+    TTL time_bucket + INTERVAL {{ .Values.ttlDays }} DAY;
+
+    CREATE MATERIALIZED VIEW IF NOT EXISTS {{ .Values.clickhouse.database }}.session_created_mv ON CLUSTER '{{ .Values.clickhouse.cluster }}'
+    TO {{ .Values.clickhouse.database }}.session_created_5m
+    AS SELECT
+        toStartOfFiveMinutes(timestamp) AS time_bucket,
+        resources_string['deployment.environment'] AS environment,
+        serviceName AS service_name,
+        attributes_string['game.operator_id'] AS operator_id,
+        uniqState(attributes_string['game.session_id']) AS s_created
+    FROM {{ .Values.clickhouse.database }}.signoz_index_v3
+    WHERE name = 'create_url' AND attributes_string['game.session_id'] != ''
+    GROUP BY time_bucket, environment, service_name, operator_id;
+
     -- Retention: signoz_index_v3 熱窗口 3 天轉 S3、總保留 30 天（2026-08-25 定案，詳見 clickhouse-mv.md）
     -- 這張表由 SigNoz migration 建立，重建叢集後 TTL 會回到 SigNoz 預設，靠本段自動補回。
     -- 鐵律：MODIFY TTL 是整組覆蓋，move 與 delete 必須同句重述；SigNoz UI retention 頁不可再動（會重蓋此 TTL）。
