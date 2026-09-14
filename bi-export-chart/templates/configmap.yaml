@@ -1,0 +1,214 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bi-traces-export-script
+  namespace: {{ .Release.Namespace }}
+data:
+  export.sh: |
+    #!/usr/bin/env bash
+    # 把 signoz_index_v3 一整天（EXPORT_TZ 時區的日曆日）的 span 匯成 Parquet 寫到 S3。
+    #
+    # 為什麼一小時一支 query、一個檔，而不是一支 query PARTITION BY 小時：
+    #   24 個 Parquet writer 同時開，每個緩衝一個 row group（≤512 MiB），尖峰會吃到 10 GiB 以上，
+    #   這台是 prod ClickHouse。依序跑記憶體有界，某小時失敗也只重跑那一小時。
+    #   （2026-09-09 實測最重的一小時：577 萬列、14.5 秒、峰值 1.42 GiB。）
+    #
+    # 輸出：
+    #   ${S3_BASE_URL}/dt=YYYY-MM-DD/hour=HH/data.parquet   24 個，Hive 分區路徑，Spark/Athena 直接認
+    #   ${S3_BASE_URL}/dt=YYYY-MM-DD/_SUCCESS                24 小時列數全對才寫；內容是 JSON manifest
+    #
+    # 冪等：同路徑覆寫（s3_truncate_on_insert），同一天重跑不會疊資料。
+    # 已知限制：role 沒有 DeleteObject，重跑一個已成功的日期時，舊的 _SUCCESS 在重寫期間（幾分鐘）
+    #   仍然存在；回補已完成的日期請先通知 BI。
+    set -euo pipefail
+
+    : "${CH_HOST:?}" "${CH_PORT:?}" "${CH_DATABASE:?}" "${S3_BASE_URL:?}" "${EXPORT_TZ:?}"
+    : "${QUERY_MAX_THREADS:?}" "${QUERY_MAX_MEMORY_BYTES:?}" "${QUERY_MAX_SECONDS:?}" "${HOUR_RETRIES:?}"
+    : "${MAX_AGE_DAYS:?}" "${MAX_INGEST_LAG_SECONDS:?}"
+
+    # log 走 stderr：export_hour 的 stdout 是回傳值（列數），不能混進去
+    log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+
+    # 所有 query 設定都用 client 參數帶，不寫在 SQL 的 SETTINGS 子句：
+    # INSERT ... SELECT ... SETTINGS 的設定只掛在 SELECT 那半邊，max_memory_usage（ProcessList 在開跑前讀）
+    # 和 s3_truncate_on_insert（S3 sink 讀 INSERT 那半邊的 context）不一定吃得到。client 參數對整條連線生效，沒有歧義。
+    #   prefer_column_name_to_alias=1：SELECT 裡 AS timestamp 蓋掉同名欄位，WHERE 的 timestamp 要指原欄位才能剪枝。
+    #   output_format_parquet_string_as_string=1：String/LowCardinality 標成 UTF8，否則 Spark/Athena 看到 binary。
+    ch() {
+      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" \
+        --receive_timeout "$((QUERY_MAX_SECONDS + 60))" --send_timeout "$((QUERY_MAX_SECONDS + 60))" \
+        --max_threads "$QUERY_MAX_THREADS" \
+        --max_memory_usage "$QUERY_MAX_MEMORY_BYTES" \
+        --max_execution_time "$QUERY_MAX_SECONDS" \
+        --prefer_column_name_to_alias 1 \
+        --s3_truncate_on_insert 1 \
+        --output_format_parquet_compression_method zstd \
+        --output_format_parquet_string_as_string 1 \
+        --output_format_parquet_compliant_nested_types 1 \
+        --output_format_json_quote_64bit_integers 0 \
+        "$@"
+    }
+
+    # ---- 決定匯出哪一天 -------------------------------------------------------------
+    # 三種來源，優先序：EXPORT_DATE（單日）> BACKFILL_DATES + JOB_COMPLETION_INDEX（Indexed Job 依序回補）> 昨天。
+    if [[ -z "${EXPORT_DATE:-}" && -n "${BACKFILL_DATES:-}" ]]; then
+      read -r -a _dates <<< "$BACKFILL_DATES"
+      EXPORT_DATE="${_dates[${JOB_COMPLETION_INDEX:?BACKFILL_DATES 需要 Indexed Job}]:?index 超出 BACKFILL_DATES}"
+    fi
+    if [[ -z "${EXPORT_DATE:-}" ]]; then
+      # 預設 = EXPORT_TZ 的「昨天」，用 ClickHouse 算，跟 SQL 裡的時區語意同一個來源。
+      EXPORT_DATE="$(ch -q "SELECT toString(toDate(now(), '${EXPORT_TZ}') - 1)")"
+    fi
+    if [[ ! "$EXPORT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+      log "FATAL EXPORT_DATE 格式錯誤: '$EXPORT_DATE'（要 YYYY-MM-DD）"; exit 2
+    fi
+    # toDate 很寬容（2026-02-30 會變 03-02），來回轉一次確認是真日期
+    if [[ "$(ch -q "SELECT toString(toDateOrNull('${EXPORT_DATE}')) = '${EXPORT_DATE}'")" != "1" ]]; then
+      log "FATAL EXPORT_DATE 不是有效日期: '$EXPORT_DATE'"; exit 2
+    fi
+    # 不允許匯出今天或未來：那一天還沒結束，寫出去的 _SUCCESS 會是謊話。
+    if [[ "$(ch -q "SELECT toDate('${EXPORT_DATE}') < toDate(now(), '${EXPORT_TZ}')")" != "1" ]]; then
+      log "FATAL ${EXPORT_DATE} 在 ${EXPORT_TZ} 還沒結束，拒絕匯出"; exit 2
+    fi
+    # 不允許太舊：raw 只留 30 天，TTL 以 UTC 日分區逐 part 刪，靠近邊界的台北日會「前幾個小時已刪、後面還在」，
+    # 每小時列數核對抓不到「來源本身就少了」，會寫出一個看起來完整的 _SUCCESS。
+    if [[ "$(ch -q "SELECT toDate('${EXPORT_DATE}') >= toDate(now(), '${EXPORT_TZ}') - ${MAX_AGE_DAYS}")" != "1" ]]; then
+      log "FATAL ${EXPORT_DATE} 超過 ${MAX_AGE_DAYS} 天，來源可能已被 TTL 刪掉一部分，拒絕匯出"; exit 2
+    fi
+
+    # ---- ingest 新鮮度：pipeline（Kafka/collector）若積壓，昨天的資料還沒全部落地，現在匯出會少 ----
+    # timestamp <= now()：gateway 放行「未來 1 小時內」的時鐘偏差 client，不排除的話 max(timestamp) 永遠在未來、
+    # lag 變負數，檢查等於沒做（2026-09-10 首跑實測 -3342s）。代價：pipeline 剛停不到 1 小時偵測不到，
+    # 但我們要的是「昨天的資料全落地了沒」，能抓到的是消費積壓數小時那種情況，這就夠了。
+    lag="$(ch -q "SELECT dateDiff('second', max(timestamp), now()) FROM ${CH_DATABASE}.signoz_index_v3 WHERE ts_bucket_start >= toUnixTimestamp(now()) - 7200 AND timestamp <= now()")"
+    if [[ -z "$lag" ]] || (( lag > MAX_INGEST_LAG_SECONDS )); then
+      log "FATAL 最新 span 距今 ${lag:-N/A} 秒 > ${MAX_INGEST_LAG_SECONDS}，ingest 可能積壓，拒絕匯出（等 pipeline 追上再重跑）"; exit 3
+    fi
+
+    DAY_PREFIX="${S3_BASE_URL}/dt=${EXPORT_DATE}"
+    log "開始匯出 dt=${EXPORT_DATE} (${EXPORT_TZ}) → ${DAY_PREFIX}/  (ingest lag ${lag}s)"
+
+    # 超過 hot retention（3 天）的日期 parts 在 S3 冷層，讀取明顯慢；只提醒，不擋。
+    cold_parts="$(ch -q "SELECT count() FROM system.parts WHERE database = '${CH_DATABASE}' AND table = 'signoz_index_v3' AND active AND disk_name != 'default' AND partition IN (toString(toDate('${EXPORT_DATE}') - 1), '${EXPORT_DATE}')")"
+    if (( cold_parts > 0 )); then
+      log "WARN 這一天有 ${cold_parts} 個 part 在 S3 冷層，每小時會比平常慢很多；若超時可加大 export.queryMaxSeconds"
+    fi
+
+    # ---- 欄位清單：對 BI 的契約，刻意不用 SELECT * -------------------------------------
+    # SigNoz 升版會在 signoz_index_v3 加欄位，SELECT * 會讓 BI 的 pipeline 在我們沒動任何東西時壞掉。
+    # 型別轉換只為了「BI 的工具讀得了」，不是清洗：
+    #   timestamp DateTime64(9) → 微秒（Parquet 奈秒時間戳 Spark 讀不了），另留 timestamp_unix_nano 原值
+    #     注意 timestamp 是 UTC 瞬間；路徑上的 dt=/hour= 是台北時間，BI 算小時要對齊時區
+    #   trace_id FixedString(32) → String（否則 Parquet 是 binary；CutToZero 去掉不足 32 字元時的 NUL 補位）
+    #   flags UInt32 / duration_nano UInt64 → Int64（Parquet 無號整數 Spark 讀成 Decimal(20,0)、Athena 版本不一；值不會超過 Int64）
+    #   resource/scope JSON 型別 → JSON 字串（ClickHouse JSON 型別直寫 Parquet 尚不穩定）
+    #   Map(LowCardinality(String), …) → Map(String, …)（key 型別標準化）
+    # 不送：ts_bucket_start、resource_fingerprint（SigNoz 內部索引）、*$$name / *_exists（帶 $ 的欄名
+    #   Hive/Athena 不接受，且全是 map 的衍生值，BI 用 resources_string['service.name'] 一樣拿得到）。
+    #   唯一例外攤平 service_name，因為幾乎每支 BI query 都會用它切。
+    SELECT_COLUMNS="
+        toDateTime64(timestamp, 6)                         AS timestamp,
+        toUnixTimestamp64Nano(timestamp)                   AS timestamp_unix_nano,
+        toStringCutToZero(trace_id)                        AS trace_id,
+        span_id,
+        parent_span_id,
+        trace_state,
+        toInt64(flags)                                     AS flags,
+        name,
+        kind,
+        kind_string,
+        toInt64(duration_nano)                             AS duration_nano,
+        status_code,
+        status_message,
+        status_code_string,
+        resources_string['service.name']                   AS service_name,
+        CAST(attributes_string AS Map(String, String))     AS attributes_string,
+        CAST(attributes_number AS Map(String, Float64))    AS attributes_number,
+        CAST(attributes_bool   AS Map(String, Bool))       AS attributes_bool,
+        CAST(resources_string  AS Map(String, String))     AS resources_string,
+        events,
+        links,
+        response_status_code,
+        external_http_url,
+        http_url,
+        external_http_method,
+        http_method,
+        http_host,
+        db_name,
+        db_operation,
+        has_error,
+        is_remote,
+        CAST(resource AS String)                           AS resource_json,
+        CAST(scope AS String)                              AS scope_json"
+
+    # 小時範圍 [start, start+1h)。ts_bucket_start 是 ORDER BY 首欄，多帶它才會走主鍵；-1800 是 SigNoz 的 bucket 寬度。
+    hour_where() {  # $1 = 'YYYY-MM-DD HH:00:00'
+      local start_expr="toDateTime('$1', '${EXPORT_TZ}')"
+      echo "ts_bucket_start >= toUnixTimestamp(${start_expr}) - 1800
+        AND ts_bucket_start <  toUnixTimestamp(${start_expr} + INTERVAL 1 HOUR)
+        AND timestamp >= toDateTime64(${start_expr}, 9)
+        AND timestamp <  toDateTime64(${start_expr} + INTERVAL 1 HOUR, 9)"
+    }
+
+    # $1 = HH；成功時 stdout 印出寫入列數。
+    # 注意：這個函式在 if 條件裡被呼叫，bash 會在裡面停用 set -e，所以每一步都要自己 || return。
+    export_hour() {
+      local hh="$1" start="${EXPORT_DATE} $1:00:00" path where src dst
+      path="${DAY_PREFIX}/hour=${hh}/data.parquet"
+      where="$(hour_where "$start")"
+
+      # 先數來源再寫：寫完後 Parquet footer 的列數必須 >= 來源（中間若有晚到資料只會變多）。
+      src="$(ch -q "SELECT count() FROM ${CH_DATABASE}.signoz_index_v3 WHERE ${where}")" || return 1
+      # 這個平台低谷也有 150 萬 span/小時，整小時 0 列只可能是 TTL 刪了或 ingest 斷了，不是「沒人玩」。
+      if (( src == 0 )); then
+        log "hour=${hh} 來源 0 列，來源本身不完整"; return 1
+      fi
+
+      ch -q "INSERT INTO FUNCTION s3('${path}', 'Parquet')
+        SELECT ${SELECT_COLUMNS}
+        FROM ${CH_DATABASE}.signoz_index_v3
+        WHERE ${where}" || return 1
+
+      # count() 對 Parquet 只讀 footer metadata（optimize_count_from_files），不會把整檔讀回來。
+      dst="$(ch -q "SELECT count() FROM s3('${path}', 'Parquet')")" || return 1
+      if (( dst < src )); then
+        log "hour=${hh} 列數不符: 來源 ${src}、Parquet ${dst}"; return 1
+      fi
+      echo "$dst"
+    }
+
+    # ---- 主迴圈 -----------------------------------------------------------------------
+    TOTAL=0
+    HOUR_ROWS_MAP=""
+    for h in $(seq 0 23); do
+      hh="$(printf '%02d' "$h")"
+      t0=$SECONDS
+      rows=""
+      for attempt in $(seq 1 "$((HOUR_RETRIES + 1))"); do
+        if rows="$(export_hour "$hh")"; then break; fi
+        rows=""
+        log "hour=${hh} 第 ${attempt} 次失敗"
+        if (( attempt <= HOUR_RETRIES )); then sleep 30; fi
+      done
+      if [[ -z "$rows" ]]; then
+        log "FATAL hour=${hh} 重試 ${HOUR_RETRIES} 次仍失敗，不寫 _SUCCESS"; exit 1
+      fi
+      log "hour=${hh} rows=${rows} $((SECONDS - t0))s"
+      TOTAL=$((TOTAL + rows))
+      HOUR_ROWS_MAP="${HOUR_ROWS_MAP:+${HOUR_ROWS_MAP}, }'${hh}', ${rows}"
+    done
+
+    # ---- 完成標記：BI 看到這個檔才拉。檔名照 Hadoop 慣例，底線開頭 Spark/Athena 會忽略。 ----
+    # 欄位不能叫 dt 或 hour：ClickHouse 預設開 use_hive_partitioning，路徑上的 dt=… 被視為分區欄，
+    # 檔案結構裡同名的欄位會被自動拿掉（2026-09-10 首跑：5 欄變 4 欄，NUMBER_OF_COLUMNS_DOESNT_MATCH）。
+    # 對 Spark 也一樣：路徑分區欄跟檔內欄位撞名會出錯，所以用 export_date。結構明確給，不讓它推斷。
+    ch -q "INSERT INTO FUNCTION s3('${DAY_PREFIX}/_SUCCESS', 'JSONEachRow',
+        'export_date String, timezone String, total_rows UInt64, hour_rows Map(String, UInt64), exported_at String')
+      SELECT
+        '${EXPORT_DATE}'                AS export_date,
+        '${EXPORT_TZ}'                  AS timezone,
+        ${TOTAL}                        AS total_rows,
+        map(${HOUR_ROWS_MAP})           AS hour_rows,
+        formatDateTime(now(), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS exported_at"
+
+    log "完成 dt=${EXPORT_DATE} total_rows=${TOTAL}"

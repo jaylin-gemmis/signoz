@@ -22,6 +22,11 @@ spec:
       default/max_expanded_ast_elements: "2000000"
     settings:
         max_server_memory_usage: "16106127360"
+        # 25.5 在容器裡預設用 cgroup memory.current 校正記憶體追蹤，這個數字含檔案 page cache 且不扣 inactive_file。
+        # 2026-09-12 實測：RSS 1.8 GiB、追蹤值 12.9 GiB（其中 8.6 GiB 是快取），距上限 13.73 只剩 <1 GiB，
+        # 任何要 1 GiB 以上的 query 都會被 OvercommitTracker 砍（BI 匯出 04:00 連兩天失敗、dashboard 偶發 code 241）。
+        # 改用程序 RSS 校正。server 層設定，改動需重啟。
+        memory_worker_use_cgroup: "0"
         # S3 冷儲存 disk + 分層 policy（hot=本地 NVMe, cold=S3）。認證走 IRSA（use_environment_credentials）。
         storage_configuration/disks/s3_cold/type: s3
         storage_configuration/disks/s3_cold/endpoint: https://signoz-data-clickhouse.s3.ap-southeast-1.amazonaws.com/data/

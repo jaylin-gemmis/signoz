@@ -1,0 +1,48 @@
+clickhouse:
+  # 跟 clickhouse-init-chart 用同一顆 image，裡面就有 clickhouse-client 與 bash
+  image: clickhouse/clickhouse-server:25.5.6
+  host: clickhouse-signoz.signoz.svc.cluster.local
+  port: 9000
+  database: signoz_traces
+
+export:
+  # 寫入目標。INSERT INTO FUNCTION s3() 在 ClickHouse server 裡執行，憑證是 ClickHouse pod 的 SA
+  # signoz-s3-reader → IRSA signoz-irsa-role，需有這顆 bucket 的 PutObject/GetObject/ListBucket
+  # （inline policy signoz-format-data-write）。2026-09-09 實測不用改 CRD，s3() 函式就吃到 IRSA。
+  s3BaseUrl: https://signoz-format-data.s3.ap-southeast-1.amazonaws.com/traces
+  # 「一天」的定義。台北日在 UTC 16:00 結束，之後 UTC 20–22 是全天流量低谷（2026-09 實測，
+  # 約 160 萬 span/小時，高峰的 1/4），所以排在台北 04:00 匯出前一天剛好。
+  timezone: Asia/Taipei
+  # 單支小時 query 的資源上限，跑在 prod ClickHouse 上，不能吃光。
+  # 2026-09-09 實測全天最重的一小時（577 萬列）：14.5 秒、峰值 1.42 GiB，這組上限有近 3 倍餘裕。
+  # 超過 3 天的日期在 S3 冷層，會慢很多；冷層回補若超時可 --set export.queryMaxSeconds=3600。
+  queryMaxThreads: 4
+  queryMaxMemoryBytes: 4294967296   # 4 GiB
+  queryMaxSeconds: 1800
+  # 每小時 query 失敗（多半是 S3 暫時性錯誤）重試次數
+  hourRetries: 2
+  # raw 只留 30 天，TTL 以 UTC 日分區逐 part 刪；靠近邊界的台北日會少前幾個小時卻看起來正常。
+  # 留 3 天安全邊界，更舊的拒絕匯出。
+  maxAgeDays: 27
+  # 開跑前檢查最新 span 距今多久。超過代表 Kafka/collector 積壓，昨天的資料還沒全落地，先不匯。
+  maxIngestLagSeconds: 900
+
+# CronJob 的 schedule 是 UTC（沒用 timeZone 欄位：舊版 apiserver 會靜默丟掉它，變成 UTC 04:00 = 台北中午高峰）。
+# "0 20 * * *" UTC = 台北 04:00，台北沒有夏令時間所以固定。
+schedule: "0 20 * * *"
+
+job:
+  # 24 小時檔實測預估 10–30 分鐘；給 4 小時是防卡死，不是預期時間
+  activeDeadlineSeconds: 14400
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+# 回補歷史：helm template 時 --set backfill.dates='{2026-09-01,2026-09-02}' 會產生一個 Indexed Job，
+# 日期依序跑（parallelism 1）。超過 maxAgeDays 的日期會被拒絕。請在流量低谷（UTC 20–22）執行。
+backfill:
+  dates: []

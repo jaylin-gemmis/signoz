@@ -1,0 +1,24 @@
+{{- /*
+回補歷史用。平常 backfill.dates 是空的，不會產生任何東西。
+一個 Indexed Job、parallelism 1：N 個日期依序跑，不會同時開 N 個 pod 打 prod ClickHouse。
+Job 是不可變的，同一組日期要重跑得先 kubectl delete job。用法見 README「BI Parquet Export」。
+*/ -}}
+{{- with .Values.backfill.dates }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bi-traces-export-backfill-{{ first . }}-to-{{ last . }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  completionMode: Indexed
+  completions: {{ len . }}
+  parallelism: 1
+  # 某個日期失敗就停，不要帶著問題繼續跑後面的日期
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ mul $.Values.job.activeDeadlineSeconds (len .) }}
+  # 跑完保留一天讓人看 log，然後自動清掉
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      {{- include "bi-export.podSpec" (dict "root" $ "backfillDates" (join " " .)) | nindent 6 }}
+{{- end }}

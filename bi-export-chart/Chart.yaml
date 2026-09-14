@@ -1,0 +1,4 @@
+apiVersion: v2
+name: bi-export
+description: Daily CronJob that exports signoz_index_v3 spans to Parquet on S3 for the BI team
+version: 1.0.0

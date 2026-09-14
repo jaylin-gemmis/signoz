@@ -1,0 +1,25 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bi-traces-export
+  namespace: {{ .Release.Namespace }}
+spec:
+  # UTC。見 values.yaml 的說明。
+  schedule: {{ .Values.schedule | quote }}
+  # 上一天還在跑就不開新的：兩支同時跑會讓 prod ClickHouse 吃到兩倍資源
+  concurrencyPolicy: Forbid
+  # 錯過排程（例如 controller 當時不在）一小時內還會補跑，超過就等明天，避免在高峰補跑
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      # 腳本內每小時已各自重試；整個 pod 層再多給一次，涵蓋 pod 被驅逐之類的情況
+      backoffLimit: 1
+      activeDeadlineSeconds: {{ .Values.job.activeDeadlineSeconds }}
+      # 用 kubectl create job --from=cronjob/... 手動觸發的 Job 不歸 CronJob 管，history limit 清不到它；
+      # 靠這個 TTL 一週後自動清。
+      ttlSecondsAfterFinished: 604800
+      template:
+        spec:
+          {{- include "bi-export.podSpec" (dict "root" $ "backfillDates" "") | nindent 10 }}
