@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 建立／換密碼：ClickHouse 專屬帳號 signoz、bi_export（定義在 CRD/clickhouse.yaml 的 spec.configuration.users）。
+# 建立／換密碼：ClickHouse 專屬帳號 signoz、bi_export、signoz_query（定義在 CRD/clickhouse.yaml 的 spec.configuration.users）。
 #   密碼：32 字元隨機，明文經 stdin 寫進 k8s Secret clickhouse-<帳號>（username／password；不印、不落地、不進 git，
 #         用 create／patch 寫入，不用 apply——apply 會把明文存進 last-applied annotation），
 #         SHA-256 寫回 CRD 的 <帳號>/password_sha256_hex（雜湊進 git 是安全的：32 字元隨機密碼無法反推）。
@@ -10,14 +10,25 @@
 # 用法：bash scripts/ch-app-users.sh                       預檢（唯讀）
 #       CONFIRM=yes bash scripts/ch-app-users.sh           建立缺的 Secret、填雜湊、套用、驗證（已存在的 Secret 沿用原密碼）
 #       ROTATE="bi_export" CONFIRM=yes bash …              換指定帳號密碼（空白或逗號分隔；之後重啟用到它的服務才生效）
-#       ROLLBACK=yes bash scripts/ch-app-users.sh          從 CHI 移除這些帳號（可重複執行；Secret 與 CRD 不動）
+#       ONLY="signoz_query" CONFIRM=yes bash …             只處理指定帳號（其他帳號的 key 不動）
+#       ONLY="signoz_query" ROLLBACK=yes bash …            從 CHI 移除指定帳號（一定要帶 ONLY；可重複執行；Secret 與 CRD 不動）
 # 執行後記得 commit CRD/clickhouse.yaml（雜湊有變）。
 set -u
 NS=signoz
 CHI=signoz
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 CRD=$REPO/CRD/clickhouse.yaml
-USERS=(signoz bi_export)
+ALL_USERS=(signoz bi_export signoz_query)
+USERS=("${ALL_USERS[@]}")
+if [[ -n ${ONLY:-} ]]; then
+  USERS=(); IFS=$' \t\n,' read -r -a _only <<< "$ONLY"
+  for u in ${_only[@]+"${_only[@]}"}; do
+    [[ " ${ALL_USERS[*]} " == *" $u "* ]] || { echo "ONLY 裡的「${u}」不是這支腳本管理的帳號（${ALL_USERS[*]}），中止"; exit 1; }
+    USERS+=("$u")
+  done
+  [[ ${#USERS[@]} -gt 0 ]] || { echo "ONLY 是空的，中止"; exit 1; }
+fi
+has_user() { [[ " ${USERS[*]} " == *" $1 "* ]]; }
 PODS=(chi-signoz-cluster-0-0-0 chi-signoz-cluster-0-1-0)
 HOSTS=(chi-signoz-cluster-0-0 chi-signoz-cluster-0-1)
 PLACEHOLDER=__SET_BY_scripts/ch-app-users.sh__
@@ -61,6 +72,8 @@ rollback() {  # rollback "<帳號 …>"：merge patch 把這些帳號的所有 k
 }
 
 if [[ ${ROLLBACK:-} == yes ]]; then
+  # 一次移除全部會讓 collector（signoz）與 BI（bi_export）立刻斷線，所以一定要明確指定
+  [[ -n ${ONLY:-} ]] || { echo "ROLLBACK 要搭配 ONLY 指定帳號（例如 ONLY=\"signoz_query\"），中止"; exit 1; }
   rollback "${USERS[*]}" && echo "已送出；約 2 分鐘熱載入。Secret 與 CRD 檔沒有動。"
   exit
 fi
@@ -99,7 +112,14 @@ auth_bad=$(ruby -ryaml -e 'auth = %w[password password_sha256_hex password_doubl
   ARGV[1].split.each { |n| a = u.keys.select { |k| k.split("/")[0] == n && auth.include?(k.split("/")[1]) }.map { |k| k.split("/")[1] }
     puts "#{n}: #{a.join(", ")}" unless a == ["password_sha256_hex"] }' "$CRD" "${USERS[*]}")
 [[ -z $auth_bad ]] || { echo "  !! CRD 裡每個帳號只能有 password_sha256_hex 一種認證方式（兩種會讓整份 users 設定載入失敗）："; echo "$auth_bad" | sed 's/^/     /'; CONFLICT=1; }
-[[ ${CONFIRM:-} == yes ]] || { echo; echo "（預檢完成，沒有改任何東西。執行：CONFIRM=yes bash scripts/ch-app-users.sh）"; exit 0; }
+# 這支只推 users，不推 profiles／clusters：CRD 的帳號若引用線上還沒有的 profile，整份 users 設定會載入失敗；
+# CRD 給了 REMOTE 但線上 cluster 還沒有 secret，推上去就是借 default 的洞（第二階段順序見 scripts/ch-phase2-verify.sh）。
+order_bad=$(ruby -ryaml -rjson -e 'crd = YAML.load_file(ARGV[0]).dig("spec","configuration"); live = JSON.parse(File.read(ARGV[1])).dig("spec","configuration") || {}
+  us = ARGV[2].split; lp = (live["profiles"] || {}).keys.map { |k| k.split("/").first }.uniq
+  us.each { |u| p = crd["users"]["#{u}/profile"]; puts "#{u} 引用 profile #{p}，線上 CHI 還沒有" if p && p != "default" && !lp.include?(p)
+    puts "#{u} 有 REMOTE，但線上 cluster 還沒有 secret" if Array(crd["users"]["#{u}/grants/query"]).any? { |g| g =~ /\bREMOTE\b/ } && !(live["clusters"] || []).all? { |c| c["secret"] } }' "$CRD" "$T/chi.json" "${USERS[*]}")
+[[ -z $order_bad ]] || { echo "  !! CRD 與線上的第二階段進度不一致（先依 scripts/ch-phase2-verify.sh 的順序套 2a／2b）："; echo "$order_bad" | sed 's/^/     /'; CONFLICT=1; }
+[[ ${CONFIRM:-} == yes ]] || { echo; echo "（預檢完成，沒有改任何東西。執行：${ONLY:+ONLY=\"$ONLY\" }${ROTATE:+ROTATE=\"$ROTATE\" }CONFIRM=yes bash scripts/ch-app-users.sh）"; exit 0; }
 [[ $CONFLICT == 0 ]] || { echo "!! 有上述衝突，中止，沒有改任何東西"; exit 1; }
 
 # 這次執行前就已在 CHI 的帳號（失敗時不能自動移除，服務可能正在用）
@@ -227,14 +247,36 @@ check() {  # check <帳號> <ok|deny:錯誤碼> <說明> <查詢>；ok 的查詢
     else echo "  ❌ $1 @${h} $3：$(head -c 160 <<<"$out" | tr '\n' ' ')"; fail=1; fi
   done
 }
-check signoz ok "跨 replica 讀 trace" "SELECT currentUser(), count() FROM signoz_traces.distributed_signoz_index_v3 WHERE timestamp > now() - INTERVAL 5 MINUTE"
-check signoz ok "讀 system.clusters" "SELECT currentUser(), count() FROM system.clusters"
-check signoz deny:497 "url() 被拒（權限，不是名單）" "SELECT * FROM url('https://signoz-format-data.s3.ap-southeast-1.amazonaws.com/x', 'TSV', 'x String')"
 # remote() 會先比對允許名單（名單外回 491、根本沒檢查權限），所以用名單內的 host 才測得到「沒有 REMOTE 權限」
-check signoz deny:497 "remote() 被拒（權限）" "SELECT * FROM remote('signoz-format-data.s3.ap-southeast-1.amazonaws.com', system.one)"
-check signoz deny:497 "讀 query_log 被拒" "SELECT count() FROM system.query_log"
-check bi_export ok "讀 system.parts" "SELECT currentUser(), count() FROM system.parts WHERE database = 'signoz_traces'"
-check bi_export deny:497 "讀授權以外的表被拒" "SELECT count() FROM signoz_traces.distributed_signoz_index_v3"
+REMOTE_Q="SELECT * FROM remote('signoz-format-data.s3.ap-southeast-1.amazonaws.com', system.one)"
+URL_Q="SELECT * FROM url('https://signoz-format-data.s3.ap-southeast-1.amazonaws.com/x', 'TSV', 'x String')"
+if has_user signoz; then   # signoz 自第二階段 2b 起有 REMOTE（migrator 需要），不再測 remote() 被拒
+  check signoz ok "跨 replica 讀 trace" "SELECT currentUser(), count() FROM signoz_traces.distributed_signoz_index_v3 WHERE timestamp > now() - INTERVAL 5 MINUTE"
+  check signoz ok "讀 system.clusters" "SELECT currentUser(), count() FROM system.clusters"
+  check signoz deny:497 "url() 被拒（權限，不是名單）" "$URL_Q"
+  check signoz deny:497 "讀 query_log 被拒" "SELECT count() FROM system.query_log"
+fi
+if has_user bi_export; then
+  check bi_export ok "讀 system.parts" "SELECT currentUser(), count() FROM system.parts WHERE database = 'signoz_traces'"
+  check bi_export deny:497 "讀授權以外的表被拒" "SELECT count() FROM signoz_traces.distributed_signoz_index_v3"
+fi
+if has_user signoz_query; then   # 面對 SigNoz 使用者：只能讀；寫入／DDL 由授權（497）與 readonly=2 兩道擋
+  check signoz_query ok "跨 replica 讀 trace" "SELECT currentUser(), count() FROM signoz_traces.distributed_signoz_index_v3 WHERE timestamp > now() - INTERVAL 5 MINUTE"
+  f0=$fail
+  check signoz_query ok "readonly＝2" "SELECT currentUser(), getSetting('readonly') = 2 FROM system.one WHERE getSetting('readonly') = 2"
+  if [[ $fail != "$f0" ]]; then echo "  ⚠️ readonly 不是 2：跳過會寫入的檢查（避免真的建表／換表）"
+  else
+  # 不存在的庫（仍符合 signoz_* 授權範圍）：權限檢查在存在檢查之前（本機 25.12 實測 497）；萬一權限錯也只會回 81，不會建出東西
+  check signoz_query deny:497 "建表被拒" "CREATE TABLE signoz_ch_app_users_nx.t (x UInt8) ENGINE = Memory"
+  # 用不存在的表名：權限檢查在存在檢查之前（本機 25.12 實測仍回 497），萬一權限沒收好也不會真的對調線上的表
+  check signoz_query deny:497 "換表（EXCHANGE）被拒" "EXCHANGE TABLES signoz_traces.ch_app_users_check_a AND signoz_traces.ch_app_users_check_b"
+  check signoz_query deny:452 "關掉查詢紀錄被拒" "SELECT 1 SETTINGS log_queries = 0"
+  check signoz_query deny:452 "解除記憶體上限被拒" "SELECT 1 SETTINGS max_memory_usage = 0"
+  fi
+  check signoz_query deny:497 "remote() 被拒" "$REMOTE_Q"
+  check signoz_query deny:497 "url() 被拒" "$URL_Q"
+  check signoz_query deny:497 "讀 query_log 被拒" "SELECT count() FROM system.query_log"
+fi
 echo
-if [[ $fail == 0 ]]; then echo "全部通過。下一步：collector／SigNoz、BI 改用新帳號；default 的 ::/0 先保留。"
-else echo "有項目失敗，先不要切換服務；必要時 ROLLBACK=yes bash scripts/ch-app-users.sh"; exit 1; fi
+if [[ $fail == 0 ]]; then echo "全部通過。"
+else echo "有項目失敗，先不要切換服務；必要時 ONLY=\"<帳號>\" ROLLBACK=yes bash scripts/ch-app-users.sh"; exit 1; fi

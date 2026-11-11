@@ -2,7 +2,7 @@
 # 驗證 ClickHouse default 帳號已收回（不設 networks/ip → operator 預設：::1、127.0.0.1、反解為 CHI pod 的來源），
 # 而且仍依賴 default 的路徑都正常。唯讀，只有 4 會開一個暫時 pod（跑完自動刪）測外部連線。
 #   1. 兩顆 system.users 裡 default 的允許來源（不應再有 ::/0）
-#   2. 跨 replica：在每顆 pod 內以 default 查 clusterAllReplicas → 另一顆要以 pod IP 連進來（靠 host_regexp 放行）
+#   2. 跨 replica：在每顆 pod 內以 default 查 clusterAllReplicas → 兩顆都要回應（有 cluster secret 後以 secret 認證）
 #   3. 服務帳號寫入照常：最近 3 分鐘 signoz／bi_export 的寫入與失敗數；Distributed 轉送佇列沒有錯誤
 #   4. operator_country 字典（CLICKHOUSE 來源、連 localhost 用 default）重新載入成功
 #   5. 從一般 pod 用 default 連線應被拒（Code 516／195）
@@ -23,7 +23,7 @@ for P in "${PODS[@]}"; do
   [[ $r == *"::/0"* ]] && ng "${P} 還允許 ::/0（熱載入還沒生效？等 1–2 分鐘重跑）" || ok "${P} 沒有 ::/0"
 done
 
-echo; echo "=== 2. 跨 replica（default 從 pod IP 連另一顆，靠 host_regexp）"
+echo; echo "=== 2. 跨 replica（clusterAllReplicas 兩顆都要回應）"
 for P in "${PODS[@]}"; do
   r=$(ch "$P" "SELECT arrayStringConcat(arraySort(groupArray(h)), ',') FROM (SELECT hostName() AS h FROM clusterAllReplicas('cluster', system.one))")
   [[ $r == "chi-signoz-cluster-0-0-0,chi-signoz-cluster-0-1-0" ]] && ok "${P} → 兩顆都回應：${r}" || ng "${P} 跨 replica 失敗：$(head -c 200 <<<"$r")"
@@ -57,4 +57,5 @@ if [[ ${SKIP_EXTERNAL:-} != yes ]]; then
 fi
 
 echo
-if [[ $fail == 0 ]]; then echo "全部通過"; else echo "有項目失敗。要退回：kubectl -n $NS patch chi signoz --type=merge --patch-file ~/chi-default-net-rollback.json"; exit 1; fi
+# 不印回退指令：舊的 chi-default-net-rollback.json 會把 default 加回 ::/0（這次入侵的根因），任何情況都不該套。
+if [[ $fail == 0 ]]; then echo "全部通過"; else echo "有項目失敗，看上面的 ❌（不要把 default 加回 ::/0）"; exit 1; fi
