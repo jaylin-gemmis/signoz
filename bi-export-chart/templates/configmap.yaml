@@ -22,7 +22,7 @@ data:
     #   仍然存在；回補已完成的日期請先通知 BI。
     set -euo pipefail
 
-    : "${CH_HOST:?}" "${CH_PORT:?}" "${CH_DATABASE:?}" "${S3_BASE_URL:?}" "${EXPORT_TZ:?}"
+    : "${CH_HOST:?}" "${CH_PORT:?}" "${CH_USER:?}" "${CLICKHOUSE_PASSWORD:?}" "${CH_DATABASE:?}" "${S3_BASE_URL:?}" "${EXPORT_TZ:?}"
     : "${QUERY_MAX_THREADS:?}" "${QUERY_MAX_MEMORY_BYTES:?}" "${QUERY_MAX_SECONDS:?}" "${HOUR_RETRIES:?}"
     : "${MAX_AGE_DAYS:?}" "${MAX_INGEST_LAG_SECONDS:?}"
 
@@ -35,7 +35,7 @@ data:
     #   prefer_column_name_to_alias=1：SELECT 裡 AS timestamp 蓋掉同名欄位，WHERE 的 timestamp 要指原欄位才能剪枝。
     #   output_format_parquet_string_as_string=1：String/LowCardinality 標成 UTF8，否則 Spark/Athena 看到 binary。
     ch() {
-      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" \
+      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" \
         --receive_timeout "$((QUERY_MAX_SECONDS + 60))" --send_timeout "$((QUERY_MAX_SECONDS + 60))" \
         --max_threads "$QUERY_MAX_THREADS" \
         --max_memory_usage "$QUERY_MAX_MEMORY_BYTES" \

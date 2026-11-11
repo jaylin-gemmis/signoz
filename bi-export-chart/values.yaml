@@ -4,6 +4,11 @@ clickhouse:
   host: clickhouse-signoz.signoz.svc.cluster.local
   port: 9000
   database: signoz_traces
+  # 2026-11-11 入侵後：改用專屬帳號 bi_export（只能讀 signoz_index_v3、用 s3()；權限見 CRD/clickhouse.yaml users）。
+  # 密碼在 Secret clickhouse-bi-export（scripts/ch-app-users.sh 產生，不進 git），以 CLICKHOUSE_PASSWORD 環境變數給 clickhouse-client，
+  # 不出現在指令列。
+  user: bi_export
+  passwordSecret: clickhouse-bi-export
 
 export:
   # 寫入目標。INSERT INTO FUNCTION s3() 在 ClickHouse server 裡執行，憑證是 ClickHouse pod 的 SA

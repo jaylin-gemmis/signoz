@@ -6,8 +6,11 @@ externalClickhouse:
   database: signoz_metrics
   traceDatabase: signoz_traces
   logDatabase: signoz_logs
-  user: default
-  password: ""
+  # 2026-11-11 入侵後：改用專屬帳號 signoz（權限見 CRD/clickhouse.yaml users），密碼從 Secret clickhouse-signoz 讀
+  # （scripts/ch-app-users.sh 產生，不進 git）。SigNoz、otel-collector、schema migrator 都吃這一組。
+  user: signoz
+  existingSecret: clickhouse-signoz
+  existingSecretPasswordKey: password
   httpPort: 8123
   tcpPort: 9000
 zookeeper:
@@ -16,10 +19,25 @@ kafka:
   enabled: false
 signoz-otel-gateway:
   enabled: false
-schemaMigrator:
+# chart 早已改讀 telemetryStoreMigrator.*，舊的 schemaMigrator.* 不會生效（只是剛好 chart 預設也是 true）。
+# ClickHouse 有 2 replica，這個必須是 true，明寫避免哪天預設改變。
+telemetryStoreMigrator:
+  # 2026-11-11：暫時停用。migrator 一開始就用 clusterAllReplicas() 檢查各 replica 的 schema_migrations，需要 REMOTE 權限；
+  # 但 default@localhost 免密碼期間給 signoz REMOTE＝可借 default 全權（見 CRD/clickhouse.yaml 第二階段說明）。
+  # chart 版本不變時沒有待跑的 migration，停用不會漏東西。
+  # TODO 第二階段（default 設密碼＋cluster secret、signoz 補 REMOTE）後改回 true，再升 SigNoz 版本。
+  enabled: false
   enableReplication: true
 otelCollector:
   replicaCount: 2
+  # request 照實際用量（2026-10-13 kubectl top：單 pod 穩態 ~0.18 核 / ~430Mi，
+  # 舊 request 100m/200Mi 長期被超過 2 倍；2026-10 Prometheus 7 天 Collector/Gateway 峰值皆 ≤ 0.52 核 / ≤ 637Mi）。
+  # 刻意不設 limit：config 沒有 memory_limiter、kafka receiver 也沒開 message_marking，
+  # 被 OOM kill 時手上的 batch 會掉；要加 limit 先補這兩項。
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
   command:
     extraArgs:
       - "--manager-config="
@@ -64,19 +82,32 @@ otelCollector:
             - kafka/traces
             - jaeger
 signoz:
-  replicaCount: 1
+  # 2026-11-07 入侵後停機（trace-funnels 未驗證 SQL injection），升到修正版（≥0.142.1）前維持 0。
+  # 不能只靠 kubectl scale：helm upgrade 會依這裡把 replica 拉回來。
+  replicaCount: 0
   service:
     type: LoadBalancer
     annotations:
       service.beta.kubernetes.io/aws-load-balancer-type: nlb
       service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+  # 實際用量很小（2026-10 Prometheus 7 天：CPU ≤ 0.01 核、記憶體 ≤ 116Mi），
+  # 原本 3Gi request 在 node 上白佔排程空間。limit 留 2Gi 給大範圍 dashboard 查詢的尖峰。
   resources:
     requests:
-      cpu: "500m"
-      memory: "3Gi"
+      cpu: "100m"
+      memory: "512Mi"
     limits:
-      cpu: "2"
-      memory: "5Gi"
+      cpu: "1"
+      memory: "2Gi"
   persistence:
     storageClass: ebs-sc-retain
     size: 20Gi
+  # 0.127 登入用 JWT，chart 不會自動產生密鑰，沒設時密鑰是空字串，任何人都能自己簽出合法 token（SigNoz issue #8400）。
+  # 密鑰放在 Secret signoz-jwt（手動建立，不進 git）；換密鑰 = 所有人重新登入。
+  # 0.143 起預設改用 opaque token，這個 env 就不再生效，升級後可以拿掉。
+  env:
+    signoz_tokenizer_jwt_secret:
+      valueFrom:
+        secretKeyRef:
+          name: signoz-jwt
+          key: secret

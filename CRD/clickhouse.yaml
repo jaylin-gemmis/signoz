@@ -20,19 +20,55 @@ spec:
       default/max_query_size: "16777216"
       default/max_ast_elements: "1000000"
       default/max_expanded_ast_elements: "2000000"
+      # 升級 25.5 → 25.12 期間的降版保險：25.12 會把 default profile 的 compatibility 套到 MergeTree 設定，
+      # 新 part 維持 25.5 讀得懂的格式（string/JSON/Dynamic serialization 等）。2026-10-21 本機實測：
+      # 有 pin 時 25.12 寫的資料 25.5.6 讀得回來；沒 pin 時 25.5.6 讀到 0 列（不報錯，資料等於消失）。
+      # 在 25.5 上設這個是 no-op。兩顆都升完、觀察穩定後才拿掉，拿掉之後就不能再降版。
+      default/compatibility: "25.5"
     settings:
-        max_server_memory_usage: "16106127360"
+        # 不寫死絕對值：上限 = ratio × 偵測到的記憶體（container memory limit 與實體 RAM 取小）。
+        # limit 13Gi → 0.9 × 13 GiB ≈ 11.7 GiB；之後換機型或調 limit 會自動跟著變。
+        # 先前寫死 15 GiB 從未生效（實際被 0.9 × 實體 15.25 GiB = 13.73 GiB 蓋掉），反而讓人誤判餘裕。
+        # 2026-10-12 帳本修正後每日峰值 7.2–7.6 GiB（04:00 匯出 + merge + dashboard），留 ~4 GiB。
+        max_server_memory_usage_to_ram_ratio: "0.9"
         # 25.5 在容器裡預設用 cgroup memory.current 校正記憶體追蹤，這個數字含檔案 page cache 且不扣 inactive_file。
         # 2026-09-12 實測：RSS 1.8 GiB、追蹤值 12.9 GiB（其中 8.6 GiB 是快取），距上限 13.73 只剩 <1 GiB，
         # 任何要 1 GiB 以上的 query 都會被 OvercommitTracker 砍（BI 匯出 04:00 連兩天失敗、dashboard 偶發 code 241）。
         # 改用程序 RSS 校正。server 層設定，改動需重啟。
         memory_worker_use_cgroup: "0"
+        # 上面只決定「拿什麼來源校正」，真正把帳本拉回來源值的開關是這個，25.5 預設 0（只讀不修）。
+        # 2026-10-05 實測：沒開時帳本每天漏 +0.23 GiB（9/13 1.5 → 10/05 6.6 GiB，jemalloc.resident 才 2.4 GiB），
+        # 照趨勢 10/08 前後 04:00 的 BI 匯出（+2 GiB）就會撞 13.73 GiB 上限被砍。server 層設定，改動需重啟。
+        memory_worker_correct_memory_tracker: "1"
         # S3 冷儲存 disk + 分層 policy（hot=本地 NVMe, cold=S3）。認證走 IRSA（use_environment_credentials）。
         storage_configuration/disks/s3_cold/type: s3
         storage_configuration/disks/s3_cold/endpoint: https://signoz-data-clickhouse.s3.ap-southeast-1.amazonaws.com/data/
         storage_configuration/disks/s3_cold/use_environment_credentials: "true"
         storage_configuration/policies/tiered/volumes/default/disk: default
         storage_configuration/policies/tiered/volumes/s3/disk: s3_cold
+    files:
+      # 對外連線允許名單（2026-11-07 入侵後加）：攻擊者經 SigNoz SQL injection 用 url()/mongodb()/remote() 把 ClickHouse 當跳板，
+      # 打 backstage、MongoDB、IMDS、自己的 8123。有這份名單後，名單外的主機一律 Code 491 UNACCEPTABLE_URL。
+      # 2026-11-10 本機 25.5.6 實測擋得到：新的 url / s3 / remote / mongodb / mysql / postgresql 呼叫、新建或新載入的同名引擎表與
+      # HTTP / CLICKHOUSE 來源字典；URL 表每次讀都會比對（名單前建的也擋）。
+      # 擋不到：Kafka 引擎、讀 ClickHouse 自己的資料（要靠帳號權限收）；名單生效前就已載入的字典（定期更新沿用舊來源）、
+      # 已掛上的 MySQL/PostgreSQL/MongoDB/Redis 表（只在建立/ATTACH 時比對）→ 可疑物件一律 DROP，不要只 DETACH。
+      # 副作用：名單外的 URL/MySQL… 表 DETACH 後無法再 ATTACH（491），重啟時也掛不回去，會讓未加條件的 system.tables 查詢報 722。
+      # 不受影響：s3_cold 冷層 disk 與 IRSA 取憑證（S3 client 只在 redirect 時比對）、cluster()/clusterAllReplicas/Distributed、連 localhost 的字典。
+      # 檔名要含 no_restart：operator 預設規則 files/config.d/*no_restart* = "no"（排在 files/config.d/*.xml = "yes" 之後，後者優先），
+      # 只更新 configmap 不重啟 pod；ClickHouse 會自己熱載入（實測約 10 秒生效）。上線前後檢查：scripts/ch-allowlist-check.sh。
+      # 之後 ClickHouse 要連新的外部主機，必須先加進這裡，否則會報 491。
+      config.d/remote_url_allow_hosts_no_restart.xml: |
+        <clickhouse>
+          <remote_url_allow_hosts>
+            <!-- BI 每日匯出 INSERT INTO FUNCTION s3()（bi-export-chart）、scripts/check-bi-export.sh -->
+            <host>signoz-format-data.s3.ap-southeast-1.amazonaws.com</host>
+            <!-- 冷層 bucket（signoz-data-clickhouse）刻意不列：S3 disk 不受名單影響（同 region 無 redirect），
+                 列進來反而讓有 S3 權限的帳號（bi_export）能用 s3() 直接讀寫冷層 part、繞過表權限（2026-11-11 審查） -->
+            <!-- operators 字典的 HTTP 來源（clickhouse-init-chart values dictionary.url），限定 8080 埠 -->
+            <host>dal-prod.5gfafa.com:8080</host>
+          </remote_url_allow_hosts>
+        </clickhouse>
     zookeeper:
       nodes:
         - host: zookeeper-0.zookeeper-headless.signoz.svc.cluster.local
@@ -41,10 +77,74 @@ spec:
           port: 2181
         - host: zookeeper-2.zookeeper-headless.signoz.svc.cluster.local
           port: 2181
+    # 帳號（2026-11-11 入侵後重整）：各服務改用專屬帳號，default 只留給本機 exec 與兩顆 replica 之間互轉。
+    #   權限在本機 25.5.6 雙 replica 實測過（collector 經 Distributed 寫入、跨 replica 讀、migrator 對既有表 ON CLUSTER 的
+    #   CREATE/ALTER/DROP、dictGet、BI s3()；url/s3/remote/file/mongodb、Kafka/URL/S3 引擎、HTTP 字典、建帳號、SYSTEM、
+    #   BACKUP、讀 query_log／users／zookeeper 都被拒）。
+    #   密碼：scripts/ch-app-users.sh 產生 32 字元隨機密碼，明文只存在 k8s Secret clickhouse-<帳號>（不進 git），
+    #   這裡只放 SHA-256（無法反推）。換密碼：ROTATE=<帳號> 重跑腳本，再重啟用到它的服務。
+    #   不寫 password_sha256_hex 的帳號，operator 會給預設密碼 "default"——新增帳號一定要經腳本。
+    #   一條 GRANT 只能一個對象（ON a, b 會讓整份 users 設定載入失敗、重啟可能起不來），腳本套用前會逐條檢查語法。
+    # ⚠️ 第二階段（和 ClickHouse 25.12 升級的重啟一起做）：default 在本機免密碼，任何能讓 ClickHouse「自己連自己」的權限
+    #   （REMOTE、CREATE DICTIONARY 的 CLICKHOUSE 來源、建 Distributed 表）都能借 default 的完整權限（本機實測可讀 query_log）。
+    #   因此這階段：signoz 不給 REMOTE → 任何建 Distributed 表的語句（含 IF NOT EXISTS、表已存在也一樣）都會被拒；
+    #   migrator 只跑還沒套用的 migration（11/10 helm upgrade 時只有 SELECT），所以平常沒事，但 SigNoz 升級要等第二階段、
+    #   clickhouse-init-chart 的帳號（要 CREATE DICTIONARY）延後、init chart 這段期間不要跑。
+    #   第二階段：default 設密碼＋cluster secret（replica 互轉不再靠 default 免密碼）→ 加 signoz_init 與 signoz 的 REMOTE。
+    # 已知接受：建 Executable 引擎表不檢查權限（無 user_scripts 目錄、SQL 寫不進去，無法執行）；
+    #   能下 DDL 的帳號可用 SETTINGS disk=disk(type='s3', endpoint=…) 繞過 remote_url_allow_hosts 對外連線
+    #   （SELECT 注入做不到，需偷到帳號密碼；根治靠 ClickHouse pod 的 egress NetworkPolicy）；
+    #   建 Merge 引擎表指向 system.query_log 可得到列數（讀不到內容）。
     users:
       default/password: ""
-      default/networks/ip:
-        - "::/0"
+      # default 不設 networks/ip → operator 預設：只允許 ::1、127.0.0.1 與反解為 CHI pod 的來源（host_regexp）。
+      # 兩顆跨 replica 查詢、Distributed 轉送、operator_country 字典連 localhost、維運 kubectl exec 都靠它。
+      # 2026-11-11 拿掉原本的 "::/0"（這次入侵的根因之一）；之前各服務已切到專屬帳號，且確認沒有外部來源在用 default。
+      # 不要再把 ::/0 或任何網段加回來；新服務一律用 scripts/ch-app-users.sh 建專屬帳號。
+      # SigNoz（query-service）、otel-collector、schema migrator 共用（chart 只有一組 externalClickhouse.user）。
+      # 沒有 REMOTE：見上方第二階段說明。
+      # 讀寫與改結構限 signoz_*；ON CLUSTER 需要 CLUSTER；system 表只給用得到的（不含 query_log／text_log／users／zookeeper）。
+      # 注意：一條 GRANT 只能一個對象（ON a, b 會讓整份 users 設定載入失敗、重啟可能起不來），新增 system 表請另起一行。
+      signoz/password_sha256_hex: "aea075a71090e097b1f88525837794f29bc48410b2962d3552ba02e584ac2c24"
+      signoz/networks/ip:
+        - "10.168.0.0/16"
+      signoz/profile: default
+      signoz/quota: default
+      signoz/grants/query:
+        - "GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW, DROP TABLE, DROP VIEW, TRUNCATE, OPTIMIZE, SHOW, dictGet ON signoz_*.*"
+        - "GRANT CREATE DATABASE ON signoz_*.*"
+        - "GRANT CLUSTER ON *.*"
+        - "GRANT SELECT ON system.clusters"
+        - "GRANT SELECT ON system.databases"
+        - "GRANT SELECT ON system.tables"
+        - "GRANT SELECT ON system.columns"
+        - "GRANT SELECT ON system.zookeeper_connection"
+        - "GRANT SELECT ON system.disks"
+        - "GRANT SELECT ON system.one"
+        - "GRANT SELECT ON system.data_skipping_indices"
+        - "GRANT SELECT ON system.replicas"
+        - "GRANT SELECT ON system.processes"
+        - "GRANT SELECT ON system.parts"
+        - "GRANT SELECT ON system.mutations"
+        - "GRANT SELECT ON system.distributed_ddl_queue"
+        - "GRANT SELECT ON system.storage_policies"
+        - "GRANT SELECT ON system.dictionaries"
+        - "GRANT SELECT ON system.macros"
+        - "GRANT SELECT ON system.settings"
+        - "GRANT SELECT ON system.merges"
+      # BI 每日匯出（bi-export-chart）：只讀 signoz_index_v3，s3() 寫出（目標主機由 remote_url_allow_hosts 限制）。
+      bi_export/password_sha256_hex: "5ef14fc93e8974aff8830c11276a2ad594541edc2d7fa48c990fa75659dac0c8"
+      bi_export/networks/ip:
+        - "10.168.0.0/16"
+      bi_export/profile: default
+      bi_export/quota: default
+      bi_export/grants/query:
+        - "GRANT SELECT ON signoz_traces.signoz_index_v3"
+        - "GRANT S3, CREATE TEMPORARY TABLE ON *.*"
+        - "GRANT SELECT ON system.parts"
+        - "GRANT SELECT ON system.tables"
+        - "GRANT SELECT ON system.columns"
+        - "GRANT SELECT ON system.one"
   defaults:
     templates:
       podTemplate: clickhouse-pod
@@ -65,13 +165,15 @@ spec:
                   port: 8123
                 periodSeconds: 5
                 failureThreshold: 60
+              # memory limit 必須 ≤ node allocatable（c6a.2xlarge 實體 15.25 GiB、allocatable ~14.4 GiB）。
+              # 原本 23Gi 超過實體記憶體等於沒設：失控時不是只砍這個 container，而是整台 node OOM。
               resources:
                 requests:
                   cpu: "2.5"
                   memory: "12Gi"
                 limits:
                   cpu: "7"
-                  memory: "23Gi"
+                  memory: "13Gi"
           nodeSelector:
             role: chi-signoz
           tolerations:

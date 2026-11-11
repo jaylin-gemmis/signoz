@@ -18,6 +18,14 @@ containers:
         value: {{ .root.Values.clickhouse.port | quote }}
       - name: CH_DATABASE
         value: {{ .root.Values.clickhouse.database | quote }}
+      - name: CH_USER
+        value: {{ required "clickhouse.user is required" .root.Values.clickhouse.user | quote }}
+      # clickhouse-client 會自動讀這個環境變數當密碼（不經指令列）
+      - name: CLICKHOUSE_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: {{ required "clickhouse.passwordSecret is required" .root.Values.clickhouse.passwordSecret | quote }}
+            key: password
       - name: S3_BASE_URL
         value: {{ .root.Values.export.s3BaseUrl | quote }}
       - name: EXPORT_TZ
