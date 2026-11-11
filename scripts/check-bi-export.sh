@@ -52,13 +52,10 @@ fi
 
 FUNNEL="('spin','init_to_login','init_to_startable','login_start_to_login_end','game_session','create_url_to_init','login_flow','resource_flow','startable_to_downloaded','init_to_playable')"
 echo; echo "=== 4. 內容抽查 dt=${D}（各小時：BI 用的 key 覆蓋率、裝置資訊、已刪 key 的殘留比例）"
-UNION=""
+# 一個小時檔一條查詢：7 個檔 UNION ALL 一起讀，Map 欄解碼的記憶體會疊加，25.12 上超過 3 GiB 上限（2026-11-11）
+printf '   %s\n' "hour	rows	session_pct	operator_pct	stage_pct	spin_seq_pct	device_rows	page_url_pct	spin_interval_pct"
 for h in $HOURS; do
-  [[ -n "$UNION" ]] && UNION="$UNION UNION ALL "
-  UNION="$UNION SELECT '${h}' AS hour, name, attributes_string, attributes_number
-                FROM $(src "dt=${D}/hour=${h}/data.parquet" Parquet)"
-done
-q "SELECT hour,
+q "SELECT '${h}' AS hour,
           count() AS rows,
           round(countIf(mapContains(attributes_string, 'game.session_id')) / rows * 100, 1) AS session_pct,
           round(countIf(mapContains(attributes_string, 'game.operator_id') OR mapContains(attributes_string, 'operator.id')) / rows * 100, 1) AS operator_pct,
@@ -67,7 +64,7 @@ q "SELECT hour,
           countIf(mapContains(attributes_string, 'device.type')) AS device_rows,
           round(countIf(mapContains(attributes_string, 'page.url')) / rows * 100, 1) AS page_url_pct,
           round(countIf(name = 'spin' AND mapContains(attributes_number, 'spin.interval_ms')) / countIf(name = 'spin') * 100, 1) AS spin_interval_pct
-   FROM (${UNION})
-   GROUP BY hour ORDER BY hour FORMAT PrettyCompactMonoBlock"
+   FROM $(src "dt=${D}/hour=${h}/data.parquet" Parquet) FORMAT TSV" | sed 's/^/   /'
+done
 echo "   預期：session/operator/stage/spin_seq 每小時都 ≈ 100（BI 在用，不該變）；"
 echo "         瘦身後 device_rows 有值、spin_interval_pct = 100、page_url_pct = 0"

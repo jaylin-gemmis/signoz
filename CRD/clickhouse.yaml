@@ -22,7 +22,8 @@ spec:
       default/max_expanded_ast_elements: "2000000"
       # 升級 25.5 → 25.12 期間的降版保險：25.12 會把 default profile 的 compatibility 套到 MergeTree 設定，
       # 新 part 維持 25.5 讀得懂的格式（string/JSON/Dynamic serialization 等）。2026-10-21 本機實測：
-      # 有 pin 時 25.12 寫的資料 25.5.6 讀得回來；沒 pin 時 25.5.6 讀到 0 列（不報錯，資料等於消失）。
+      # 有 pin 時 25.12 寫的資料 25.5.6 讀得回來；沒 pin 時 25.5.6 開機把 part 判壞移到 detached，資料等於消失。
+      # 2026-11-11 再照線上路徑實測（25.5 建表 → 25.12+pin 接手寫入合併 → 退回 25.5）：0 壞 part、查詢結果不變。
       # 在 25.5 上設這個是 no-op。兩顆都升完、觀察穩定後才拿掉，拿掉之後就不能再降版。
       default/compatibility: "25.5"
     settings:
@@ -156,7 +157,7 @@ spec:
           serviceAccountName: signoz-s3-reader
           containers:
             - name: clickhouse
-              image: clickhouse/clickhouse-server:25.5.6
+              image: clickhouse/clickhouse-server:25.12.11.4
               # 啟動探針：CH 載入大量 parts + s3 access check 啟動慢，給 5 分鐘寬容，
               # 期間暫停 liveness/readiness，避免啟動未完成就被 probe 砍造成 CrashLoopBackOff。
               startupProbe:
