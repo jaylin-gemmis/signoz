@@ -7,7 +7,8 @@ externalClickhouse:
   traceDatabase: signoz_traces
   logDatabase: signoz_logs
   # 2026-11-11 入侵後：改用專屬帳號 signoz（權限見 CRD/clickhouse.yaml users），密碼從 Secret clickhouse-signoz 讀
-  # （scripts/ch-app-users.sh 產生，不進 git）。SigNoz、otel-collector、schema migrator 都吃這一組。
+  # （scripts/ch-app-users.sh 產生，不進 git）。otel-collector、schema migrator 用這一組；SigNoz query-service 自 2026-11-11
+  # 起改用只讀的 signoz_query（下方 signoz.env 覆寫 DSN）。換 signoz 密碼要重啟 collector；SigNoz 容器雖仍被 chart 注入這組 env，但不拿來連線。
   user: signoz
   existingSecret: clickhouse-signoz
   existingSecretPasswordKey: password
@@ -22,11 +23,11 @@ signoz-otel-gateway:
 # chart 早已改讀 telemetryStoreMigrator.*，舊的 schemaMigrator.* 不會生效（只是剛好 chart 預設也是 true）。
 # ClickHouse 有 2 replica，這個必須是 true，明寫避免哪天預設改變。
 telemetryStoreMigrator:
-  # 2026-11-11：暫時停用。migrator 一開始就用 clusterAllReplicas() 檢查各 replica 的 schema_migrations，需要 REMOTE 權限；
-  # 但 default@localhost 免密碼期間給 signoz REMOTE＝可借 default 全權（見 CRD/clickhouse.yaml 第二階段說明）。
-  # chart 版本不變時沒有待跑的 migration，停用不會漏東西。
-  # TODO 第二階段（default 設密碼＋cluster secret、signoz 補 REMOTE）後改回 true，再升 SigNoz 版本。
-  enabled: false
+  # migrator 一開始就用 clusterAllReplicas() 檢查各 replica 的 schema_migrations，需要 REMOTE 權限。
+  # 2026-11-11 曾暫時停用（當時給 signoz REMOTE＝可借 default 全權）；第二階段 cluster secret 生效、signoz 補 REMOTE 後改回 true
+  # （見 CRD/clickhouse.yaml 說明；驗證 scripts/ch-phase2-verify.sh）。SigNoz 每次升版都要它跑 schema migration。
+  # ⚠️ 2b（signoz 的 REMOTE）還沒套上前不要 helm upgrade：migrator 這個 pre-upgrade hook 會因 497 失敗，整個 upgrade 中止。
+  enabled: true
   enableReplication: true
 otelCollector:
   replicaCount: 2
@@ -106,6 +107,18 @@ signoz:
   # 密鑰放在 Secret signoz-jwt（手動建立，不進 git）；換密鑰 = 所有人重新登入。
   # 0.143 起預設改用 opaque token，這個 env 就不再生效，升級後可以拿掉。
   env:
+    # query-service 改用只讀帳號 signoz_query（2026-11-11 拆帳號；權限見 CRD/clickhouse.yaml）。SigNoz 有「登入者可跑任意 SQL」的
+    # 已知問題，這個連線的權限＝所有登入者的權限；collector／migrator 仍用 externalClickhouse 的 signoz（有 DDL）。
+    # chart 的 signoz.env 會 mergeOverwrite 預設的 signoz_telemetrystore_clickhouse_dsn（不會產生重複 env）。
+    # 密碼變數取名 zz_ 開頭：chart 依 key 反向字母序輸出 env，DSN 裡的 $(ZZ_…) 只能引用排在它前面的變數。
+    # 密碼存在 Secret clickhouse-signoz-query（scripts/ch-app-users.sh 建立）；Secret 不存在時 pod 會卡在 CreateContainerConfigError。
+    # 限制：chart 的 CLICKHOUSE_USER／CLICKHOUSE_PASSWORD（signoz 帳號）仍會注入這個容器（chart 寫死），只是不再拿來連線。
+    zz_clickhouse_query_password:
+      valueFrom:
+        secretKeyRef:
+          name: clickhouse-signoz-query
+          key: password
+    signoz_telemetrystore_clickhouse_dsn: "tcp://$(CLICKHOUSE_HOST):$(CLICKHOUSE_PORT)/?username=signoz_query&password=$(ZZ_CLICKHOUSE_QUERY_PASSWORD)"
     signoz_tokenizer_jwt_secret:
       valueFrom:
         secretKeyRef:
