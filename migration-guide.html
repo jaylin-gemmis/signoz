@@ -133,7 +133,7 @@ kubectl apply -f CRD/zookeeper.yaml
 kubectl apply -f CRD/clickhouse.yaml
 
 # 3. SigNoz (wait for ClickHouse + ZooKeeper Running)
-helm install signoz signoz/signoz -f signoz/values.yaml -n signoz
+helm install signoz signoz/signoz --version 0.127.1 -f signoz/values.yaml -n signoz
 
 # 4. OTel Gateway + GeoIP (includes IRSA ServiceAccount)
 helm install otel-gateway ./otel-gateway-chart -n signoz
@@ -314,7 +314,7 @@ spec:
 <h2 id="phase3">Phase 3: SigNoz Helm</h2>
 <div class="card warn">Kafka topic names and broker must match what OTel Gateway exports to. Update <code>signoz/values.yaml</code> before installing.</div>
 
-<pre><code>helm install signoz signoz/signoz -f signoz/values.yaml -n signoz
+<pre><code>helm install signoz signoz/signoz --version 0.127.1 -f signoz/values.yaml -n signoz
 
 # Verify
 kubectl get pods -n signoz</code></pre>
@@ -339,7 +339,7 @@ kafka:
   enabled: false
 signoz-otel-gateway:
   enabled: false
-schemaMigrator:
+telemetryStoreMigrator:
   enableReplication: true
 otelCollector:
   replicaCount: 2
@@ -526,9 +526,9 @@ maxDurationNano: 900000000000</code></pre>
 
 <table>
   <tr><th>Topic</th><th>Partitions</th><th>Replication Factor</th><th>Max Message</th><th>Retention</th></tr>
-  <tr><td><code>signoz-traces-v1</code></td><td>6</td><td>2</td><td>5242880</td><td>7 days</td></tr>
-  <tr><td><code>signoz-logs-v1</code></td><td>4</td><td>2</td><td>5242880</td><td>7 days</td></tr>
-  <tr><td><code>signoz-metrics-v1</code></td><td>2</td><td>2</td><td>5242880</td><td>7 days</td></tr>
+  <tr><td><code>signoz-traces-v1</code></td><td>6</td><td>2</td><td>5242880</td><td>24 hours</td></tr>
+  <tr><td><code>signoz-logs-v1</code></td><td>4</td><td>2</td><td>5242880</td><td>24 hours</td></tr>
+  <tr><td><code>signoz-metrics-v1</code></td><td>2</td><td>2</td><td>5242880</td><td>24 hours</td></tr>
 </table>
 
 <div class="card info">
@@ -542,15 +542,15 @@ maxDurationNano: 900000000000</code></pre>
 # Inside the pod:
 kafka-topics.sh --bootstrap-server kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092 \
   --create --topic signoz-traces-v1 --partitions 6 --replication-factor 2 \
-  --config max.message.bytes=5242880 --config retention.ms=604800000
+  --config max.message.bytes=5242880 --config retention.ms=86400000
 
 kafka-topics.sh --bootstrap-server kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092 \
   --create --topic signoz-logs-v1 --partitions 4 --replication-factor 2 \
-  --config max.message.bytes=5242880 --config retention.ms=604800000
+  --config max.message.bytes=5242880 --config retention.ms=86400000
 
 kafka-topics.sh --bootstrap-server kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092 \
   --create --topic signoz-metrics-v1 --partitions 2 --replication-factor 2 \
-  --config max.message.bytes=5242880 --config retention.ms=604800000</code></pre>
+  --config max.message.bytes=5242880 --config retention.ms=86400000</code></pre>
 </details>
 
 <!-- Phase 7 -->

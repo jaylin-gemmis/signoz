@@ -4,10 +4,12 @@ image:
   collector: otel/opentelemetry-collector-contrib:0.129.1
   awsCli: amazon/aws-cli:2.27.31
 
+# request 照實際用量（2026-10 Prometheus 7 天：單 pod CPU ≤ 0.52 核、記憶體 ≤ 637Mi，常態 ~130Mi），
+# 只影響共用 node 的排程佔位。limit 刻意不動：memoryLimiter（1800/400 MiB）是配 2Gi 設計的，降 limit 要一起改。
 resources:
   requests:
-    cpu: 500m
-    memory: 1Gi
+    cpu: 250m
+    memory: 512Mi
   limits:
     cpu: 1
     memory: 2Gi

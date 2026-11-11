@@ -1,3 +1,5 @@
+# ⚠️ 已停用，不要 apply。線上 collector 設定由 helm 依 signoz/values.yaml 產生（2026-10-12 比對確認），
+# 這份與線上不同，apply 會改掉線上行為。保留只供參考（attributes_limits 等），見 README「Helm Upgrade」。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -36,7 +38,7 @@ data:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
         traces:
-          topic: signoz-traces
+          topic: signoz-traces-v1
           encoding: otlp_proto
         group_id: signoz-traces-consumer
         initial_offset: earliest
@@ -44,7 +46,7 @@ data:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
         logs:
-          topic: signoz-logs
+          topic: signoz-logs-v1
           encoding: otlp_proto
         group_id: signoz-logs-consumer
         initial_offset: earliest
@@ -52,7 +54,7 @@ data:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
         metrics:
-          topic: signoz-metrics
+          topic: signoz-metrics-v1
           encoding: otlp_proto
         group_id: signoz-metrics-consumer
         initial_offset: earliest

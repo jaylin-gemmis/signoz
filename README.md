@@ -85,20 +85,34 @@ kubectl get pods -n signoz -w | grep chi-signoz
 **EKS 遷移注意**：
 
 - 修改 `storageClassName: local-path` 為 EKS 的 StorageClass
-- `max_server_memory_usage` 目前設為 10 GiB，EKS 建議調為 12 GiB（修改 `CRD/clickhouse.yaml` 中的值為 `12884901888`）
+- 記憶體上限不寫死：`max_server_memory_usage_to_ram_ratio: 0.9` × container memory limit（目前 13Gi → ≈ 11.7 GiB）。改 limit 時上限自動跟著變；limit 必須 ≤ node allocatable
 
 ### Step 4: Create Kafka Topics
 
-> Kafka 使用現有的外部 Kafka cluster，不需要自行部署。
-> 請 Kafka 管理者建立以下 Topics：
+> Kafka 用的是**公司共用的 Kafka**（`kafka` namespace 的 Strimzi `kafka-cluster`，
+> bootstrap `kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092`），不屬於 SigNoz，不要改它的 broker 設定。
+> 早期在 `signoz` namespace 自建過一套 Kafka（`CRD/kafka.yaml`、`CRD/kafka-topics.yaml`），
+> 改接共用 Kafka 後已刪除，需要時看 git 歷史（commit `5752264`）。
+
+SigNoz 只在上面用三個 topic（用 CLI 手動建，不在 Strimzi 的 KafkaTopic CR 裡）：
+
+| Topic | Partitions | RF | min.insync | retention | max.message.bytes |
+| ----- | ---------- | -- | ---------- | --------- | ----------------- |
+| `signoz-traces-v1`  | 6 | 2 | 1 | 24h | 5 MiB |
+| `signoz-logs-v1`    | 4 | 2 | 1 | 24h | 5 MiB |
+| `signoz-metrics-v1` | 2 | 2 | 1 | 24h | 5 MiB |
 
 ```bash
-kafka-topics.sh --bootstrap-server <KAFKA_BOOTSTRAP>:9092 --create --topic signoz-traces --partitions 6 --replication-factor 2
-kafka-topics.sh --bootstrap-server <KAFKA_BOOTSTRAP>:9092 --create --topic signoz-logs --partitions 4 --replication-factor 2
-kafka-topics.sh --bootstrap-server <KAFKA_BOOTSTRAP>:9092 --create --topic signoz-metrics --partitions 2 --replication-factor 2
+# 新環境重建時（務必明確帶 --replication-factor，broker 預設值可能是 1）
+kafka-topics.sh --bootstrap-server <KAFKA_BOOTSTRAP>:9092 --create --topic signoz-traces-v1  --partitions 6 --replication-factor 2 --config retention.ms=86400000 --config max.message.bytes=5242880
+kafka-topics.sh --bootstrap-server <KAFKA_BOOTSTRAP>:9092 --create --topic signoz-logs-v1    --partitions 4 --replication-factor 2 --config retention.ms=86400000 --config max.message.bytes=5242880
+kafka-topics.sh --bootstrap-server <KAFKA_BOOTSTRAP>:9092 --create --topic signoz-metrics-v1 --partitions 2 --replication-factor 2 --config retention.ms=86400000 --config max.message.bytes=5242880
 ```
 
-確認 Kafka 的 `message.max.bytes` 至少為 `5242880`（5 MiB）。
+- RF 2 + `min.insync.replicas=1` + gateway 預設 acks=1：掛一台 broker 不中斷；collector lag 平常 ≈ 0，
+  Kafka 獨有的資料只有最後幾秒，對 tracing 是可接受的取捨。要升級須 RF 3 + min.insync 2 + acks=all 三者一起改，
+  **RF 2 時不可把 min.insync 設成 2**（掛一台就擋寫入）。
+- topic 名稱要跟 `otel-gateway` 的 exporter、`signoz/values.yaml` 的 collector receiver 兩邊一致。
 
 ### Step 5: Update Kafka Connection
 
@@ -111,7 +125,7 @@ brokers:
   - <KAFKA_BOOTSTRAP_ADDRESS>:9092
 ```
 
-**`signoz/otel-collector.yaml`** — 所有 `brokers` 欄位：
+**`signoz/values.yaml`** — `otelCollector.config.receivers` 底下所有 `brokers` 欄位：
 
 ```yaml
 brokers:
@@ -121,7 +135,7 @@ brokers:
 ### Step 6: Deploy SigNoz (Helm)
 
 ```bash
-helm install signoz signoz/signoz -n signoz -f signoz/values.yaml
+helm install signoz signoz/signoz -n signoz --version 0.127.1 -f signoz/values.yaml
 ```
 
 等待 signoz-0 Running：
@@ -130,16 +144,10 @@ helm install signoz signoz/signoz -n signoz -f signoz/values.yaml
 kubectl get pods -n signoz -w | grep signoz-0
 ```
 
-### Step 7: Apply OTel Collector ConfigMap
+### Step 7: ~~Apply OTel Collector ConfigMap~~（已不需要）
 
-覆蓋 Helm 產生的預設 configmap：
-
-```bash
-kubectl apply -f signoz/otel-collector.yaml
-kubectl rollout restart deployment/signoz-otel-collector -n signoz
-```
-
-> **Important**: 每次 `helm upgrade` 後都需要重新 apply 這份 configmap。
+collector 的 Kafka receiver 已寫在 `signoz/values.yaml`，Step 6 的 Helm 產生的 configmap 就是正確設定。
+`signoz/otel-collector.yaml` 是舊做法留下的，與線上不同，**不要 apply**（見 [Helm Upgrade](#helm-upgrade)）。
 
 ### Step 8: Deploy OTel Gateway
 
@@ -170,33 +178,41 @@ kubectl apply -f signoz/rate-limit.yaml
 
 | Component      | Replicas | CPU Req | CPU Limit | Mem Req | Mem Limit |
 | -------------- | -------- | ------- | --------- | ------- | --------- |
-| ClickHouse     | 2        | 2.5     | 5         | 9 GiB   | 18 GiB    |
-| ZooKeeper      | 3        | 200m    | 500m      | 512 MiB | 1 GiB     |
-| SigNoz (Query) | 1        | 500m    | 2         | 3 GiB   | 5 GiB     |
-| OTel Collector | 2        | -       | -         | -       | -         |
-| OTel Gateway   | 2        | 500m    | 1         | 1 GiB   | 2 GiB     |
+| ClickHouse     | 2        | 2.5     | 7         | 12 GiB  | 13 GiB    |
+| ZooKeeper      | 3        | 500m    | 1         | 512 MiB | 1 GiB     |
+| SigNoz (Query) | 1        | 100m    | 1         | 512 MiB | 2 GiB     |
+| OTel Collector | 2        | 250m    | -         | 512 MiB | -         |
+| OTel Gateway   | 2        | 250m    | 1         | 512 MiB | 2 GiB     |
 
-**總需求（不含 Kafka）：~12 CPU / ~35 GiB Memory**
+**Request 合計（不含 Kafka）：~7.6 CPU / ~28 GiB Memory**
+
+Collector 刻意不設 limit：config 沒有 `memory_limiter`、Kafka receiver 也沒開 `message_marking`，被 OOM kill 時手上的 batch 會掉。要加 limit 先補這兩項。
 
 ## Key Settings
 
 | Setting                                   | Value                            | Description                                 |
 | ----------------------------------------- | -------------------------------- | ------------------------------------------- |
-| ClickHouse `max_server_memory_usage`      | 10 GiB（已寫入 clickhouse.yaml） | 限制 ClickHouse 記憶體上限                  |
+| ClickHouse `max_server_memory_usage_to_ram_ratio` | 0.9（已寫入 clickhouse.yaml） | 記憶體上限 = 0.9 × container limit（13Gi → ≈ 11.7 GiB），超過時砍 query（code 241）而非整個程序 |
 | Gateway `batch.send_batch_size`           | 5000                             | 控制單次 Kafka message 大小，避免超過 5 MiB |
-| Kafka `message.max.bytes`                 | 5 MiB                            | 需請 Kafka 管理者確認此設定                 |
-| SigNoz `schemaMigrator.enableReplication` | true                             | ClickHouse 多副本必須開啟                   |
+| Kafka topic `max.message.bytes`           | 5 MiB                            | 建 topic 時以 topic 層級設定（見 Step 4），不動共用 broker 設定；需 ≥ gateway `maxMessageBytes` |
+| SigNoz `telemetryStoreMigrator.enableReplication` | true                     | ClickHouse 多副本必須開啟（舊 key `schemaMigrator.*` 已不生效） |
 | ClickHouse `memory_worker_use_cgroup`     | 0（已寫入 clickhouse.yaml）      | 25.5 預設讀 cgroup 會把 page cache 算成自己的用量，帳本頂到上限後 OvercommitTracker 亂砍 query；改讀 RSS。健康檢查：`MemoryTracking` 應接近 `MemoryResident` |
+| ClickHouse `memory_worker_correct_memory_tracker` | 1（已寫入 clickhouse.yaml） | 25.5 預設 0：背景只讀 jemalloc 不修帳本，帳本每天漏 ~0.23 GiB 直到撞上限。開了才會定期把 `MemoryTracking` 拉回實際值 |
 
 ## Helm Upgrade
 
-升級 SigNoz 後需要重新 apply 自訂的 configmap：
-
 ```bash
-helm upgrade signoz signoz/signoz -n signoz -f signoz/values.yaml
-kubectl apply -f signoz/otel-collector.yaml
-kubectl rollout restart deployment/signoz-otel-collector -n signoz
+helm upgrade signoz signoz/signoz -n signoz --version 0.127.1 -f signoz/values.yaml
 ```
+
+- `helm upgrade` 一律帶 `--version` 鎖住目前 chart 版本，否則會順便升級 SigNoz。
+- **不要再 apply `signoz/otel-collector.yaml`。** 2026-10-12 比對線上 configmap，內容與 chart 依
+  `signoz/values.yaml` 渲染的完全相同，代表線上一直跑的是 chart 版本（Kafka receiver 就寫在 values 裡）。
+  `otel-collector.yaml` 跟線上不同（多了 `attributes_limits`、少了 `metadataexporter.enabled`，topic
+  之前還是沒有 `-v1` 的舊名），apply 下去反而會改掉線上行為。collector 設定要改就改 `signoz/values.yaml`。
+- upgrade 時 `signoz-telemetrystore-migrator` Job 會以 pre-upgrade hook 重跑：先刪掉舊 Job 再建新的，
+  helm 等它跑完才更新其他資源。schema 已是最新時它只做檢查，約 20 秒。
+- 改到 pod template（resources 等）的話，collector 會滾動重啟，`signoz-0` 只有 1 個 replica，UI 會斷約 1 分鐘。
 
 ## BI Parquet Export（`bi-export-chart/`）
 

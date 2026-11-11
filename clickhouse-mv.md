@@ -925,7 +925,9 @@ DROP TABLE IF EXISTS signoz_traces.session_funnel_5m ON CLUSTER 'cluster' SYNC;
 設計取捨（為什麼不是在 session_funnel_5m 加欄位）：
 - create_url 由營運商伺服器呼叫，`geo.*` 是伺服器位置（100% SG）不是玩家，放進帶 geo 維度的表只會讓 Country/Region 篩選出負流失，所以獨立一張表、不存 geo。
 - 只放 uniq 狀態，沒有 cnt：回填與 MV 重疊、重跑都不會重複計數；既有 session_funnel_mv 一行不動，壞了 DROP 兩張表就還原。
-- 表格 SQL 用 `greatest(建立連結, 進站)` 當分母：歷史沒回填、或選了 Country/Region（本表不套這兩個篩選）時自動退回以進站為 100%：第 0 列的 % 變成「建立連結資料覆蓋率」（沒回填就是 0），第 1 列流失顯示 0，看到這個就是資料覆蓋問題不是玩家行為。
+- 表格 SQL 用 `greatest(建立連結, 進站)` 當分母：歷史沒回填時第 0 列為 0、自動退回以進站為 100%，第 1 列流失顯示 0，看到這個就是資料覆蓋問題不是玩家行為。
+- **第 0 列與 Country/Region 篩選**（2026-09-16 修正）：本表沒有玩家國家，直接比會出現「全部國家的 create_url」vs「該國的 init」= 18000 vs 300 的假流失。現行做法：篩 **Region** → 第 0 列歸零標「不適用」；篩 **Country** → 改用營運商主要國家歸屬（見下方 Dictionary 2）。原本以為 `greatest()` 會自動處理是錯的——它只在 c0 < a 時退回，篩國家時 c0 反而更大。
+- 要讓 create_url 能按玩家國家看，唯一的路是後端在 create_url span 帶上營運商 launch request 裡的玩家 IP / 國家（如果 API 有帶），MV 7 再加 country 維度；沒 init 的 session 沒有任何前端 span，無法事後推回國家。
 - 注意 create_url 不等於玩家有點：大廳預產 URL、重試、機器人都算在第 0 列。
 
 ### 建表 + MV
@@ -1000,6 +1002,60 @@ DROP TABLE IF EXISTS signoz_traces.session_created_5m ON CLUSTER 'cluster' SYNC;
 ```
 
 ---
+
+## Dictionary 2: operator_country — 營運商主要國家（create_url 的國家代理）
+
+用途：Session Funnel 第 0 列（create_url）沒有玩家國家（營運商伺服器呼叫，GeoIP 全是 SG 機房）。篩 Country 時改用
+「營運商的主要國家」歸屬：每家營運商近 7 天前端 session 的 GeoIP 取最多的國家與佔比，存成 dictionary，每 24h 每個 replica 各自重算。
+
+量測（2026-09-16，prod 近 3 天 spin，session 去重）：前 30 大營運商全部單一國家、純度 95.4–99.6%，全平台加權 **98%**。
+建好後約 1,100 家、**約 88% 可歸屬（share >= 0.75, sessions >= 20），覆蓋 99.8% session**。不可歸屬的多是小流量或真跨國（`IG-W88-CNY` 名帶 CNY 但 68% 在泰國）。
+
+設計取捨：
+- Dictionary 而不是 refreshable MV：database 不是 `Replicated` engine，refreshable MV 兩個 replica 各刷一次、往同一張 replicated 表寫兩份，要換 ReplacingMergeTree + FINAL 才收斂。Dictionary 每個 replica 各載一份、無此問題，且 repo 已有 `operators` dictionary 同模式。
+- 來源用 `session_funnel_5m`（已是 operator × country 的 session 去重聚合，7 天幾萬列），不掃原始 spin（幾億列、4 天在 S3 冷層）。
+- 門檻 0.75 / 20 寫在 funnel query 不寫在 dictionary，調整不用重建。
+- 只解 Country，**Region 仍不適用**（市場推不出省份），第 0 列歸零並標示。
+- 歸屬條件：`share >= 0.75` **且 `sessions >= 20`**（空國家在分母，平台約 2–3% session 無 GeoIP，0.75 ≈ 有 GeoIP 者的 77%；0.8 會誤刷 `747LIVE-PHP` 這種 79% PH 的單一市場營運商）。空國家留在分母、不參與選主要國家，所以缺口期間 share 自然掉到門檻下→不歸屬，而不是拿殘餘 3 個樣本硬歸屬。來源只算 `environment = 'prod'`（QA 從 TW/SG 打會翻小營運商的主要國家）。
+- 視窗錨在整天 `[toStartOfDay(now()) - N DAY, toStartOfDay(now()))`：兩個 replica 各自刷新、時間點不同，錨定後算出同一份，不會 SigNoz 打到哪顆 replica 第 0 列就不同。
+- 第 0 列標題會依情況變：正常「依營運商主要市場歸屬」；**低於進站 → 標不適用**；**為 0** → 標「無可歸屬營運商」。標題不寫 98%，那是一次性量測。
+- **只對「有自己市場營運商」的國家有意義**（PH/TH/ID/VN/CN/BD…）。玩家散在別國營運商裡的國家算不出來：2026-09-16 AE 有 4,010 個 init，幾乎全來自 `-PHP` 營運商（海灣國家的菲律賓玩家），那些 create_url 全歸在 PH；AE 市場的營運商只有 11 個 create_url。這不是 bug，是 create_url 端根本沒有任何能連到 AE 玩家的資訊。
+- 多選國家時只看單一主要國家：50% CN / 45% TW 的營運商選 `['CN','TW']` 也不歸屬。常見再存 top-2。
+- 這是近似。真解要後端在 create_url 帶玩家 IP。
+- 用 `CREATE OR REPLACE`：改 values 後 `helm upgrade` 會生效（`IF NOT EXISTS` 會靜默不動）。放在 retention ALTER **之後**，ON CLUSTER 若因 replica 不在而 timeout 不會擋住 retention 那條。
+- 來源用 `USER 'default' PASSWORD ''`：若 SRE 之後給 default 加密碼，刷新會失敗、`system.dictionaries.last_exception` 會有值、重啟後 lazy load 失敗整個 panel 報錯。runbook 查 `last_exception`。
+
+Funnel query 的 `cr` 子查詢（完整版在 Game Monitor 的 Session Funnel widget）：
+```sql
+uniqMergeIf(s_created,
+  NOT region_filtered AND (NOT country_filtered OR (
+    dictGet('signoz_traces.operator_country', 'share', tuple(toString(operator_id))) >= 0.75
+    AND dictGet('signoz_traces.operator_country', 'sessions', tuple(toString(operator_id))) >= 20
+    AND dictGet('signoz_traces.operator_country', 'country_iso_code', tuple(toString(operator_id))) IN ({{.Country}})
+  ))
+) AS c0
+```
+**不要寫 `if(cond, 0, uniqMerge(...))`**：cond 是常數時優化器砍掉聚合分支，整段變非聚合、每列吐一次（2026-09-16 實測 30 萬列 × 10）。
+
+### 建立 / 驗證
+
+DDL 在 `clickhouse-init-chart/templates/configmap.yaml`（Dictionary 2，檔尾），`helm template` 渲染後 `kubectl exec -i ... clickhouse-client -n <` 建立即可；`CREATE OR REPLACE` 重跑無害。
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --query "
+SELECT count() AS operators, countIf(share >= 0.75) AS attributable,
+       round(sumIf(sessions, share >= 0.75) / sum(sessions) * 100, 1) AS sessions_covered_pct
+FROM signoz_traces.operator_country"
+# system.dictionaries 顯示 NOT_LOADED 是 lazy load，第一次 dictGet 才載入，不是錯誤
+```
+
+### 驗證「國家流失」是真是假
+篩 Country 後第 0→1 列流失若異常，兩邊都改用 operator_id 算一次（不碰 GeoIP）對照：2026-09-16 CN 45% 流失經此驗證為真，
+且集中在 WPK-CNY 36%、BBIN-CNY 11.5%、IG-KMSP-CNY 5.6%（大廳預產 URL / 機器人），TSLA-CNY 等正常 82–91%。
+
+### 刪除
+```bash
+kubectl exec chi-signoz-cluster-0-0-0 -n signoz -- clickhouse-client --query "DROP DICTIONARY IF EXISTS signoz_traces.operator_country ON CLUSTER 'cluster'"
+```
 
 ## Retention 管理：signoz_index_v3 熱窗口 3 天／總保留 30 天（2026-08-25 定案）
 

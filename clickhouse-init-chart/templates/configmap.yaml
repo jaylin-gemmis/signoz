@@ -292,3 +292,38 @@ data:
         toDateTime(timestamp) + toIntervalSecond(2592000),
         toDateTime(timestamp) + toIntervalSecond(259200) TO VOLUME 's3'
     SETTINGS materialize_ttl_after_modify = 0;
+
+    -- Dictionary 2: operator_country — 每家營運商的「主要國家」與佔比，當 create_url（後端 span，只有 SG 機房 IP）的國家代理。
+    -- 來源是 session_funnel_5m（已是 operator × country 的 session 去重聚合），只算 prod、視窗錨在整天（兩個 replica 各自刷新，
+    -- 錨定後算出同一份）。空國家（GeoIP 缺口）留在分母、不參與選主要國家：缺口期間 share 自然掉到門檻下而不是用殘餘樣本硬歸屬。
+    -- 2026-09-16 量測：前 30 大營運商純度 95–99.6%，全平台加權 98%。Session Funnel 篩 Country 時用 share >= 0.75 且 sessions >= 20 歸屬。
+    -- CREATE OR REPLACE：values 改了 helm upgrade 會生效（IF NOT EXISTS 會靜默不動）。放在 retention ALTER 之後，
+    -- 這條若因 replica 不在而 timeout 不會擋住 retention 那條必跑的語句。
+    CREATE OR REPLACE DICTIONARY {{ .Values.clickhouse.database }}.operator_country ON CLUSTER '{{ .Values.clickhouse.cluster }}'
+    (
+        operator_id String,
+        country_iso_code String,
+        share Float64,
+        sessions UInt64
+    )
+    PRIMARY KEY operator_id
+    SOURCE(CLICKHOUSE(
+        HOST 'localhost' PORT 9000 USER 'default' PASSWORD ''
+        QUERY 'SELECT operator_id, country_iso_code, share, sessions FROM (
+                 SELECT operator_id,
+                        argMaxIf(country, n, country != \'\') AS country_iso_code,
+                        round(maxIf(n, country != \'\') / sum(n), 3) AS share,
+                        sum(n) AS sessions
+                 FROM (
+                   SELECT toString(operator_id) AS operator_id, toString(country_iso_code) AS country, uniqMerge(s_arrived) AS n
+                   FROM {{ .Values.clickhouse.database }}.session_funnel_5m
+                   WHERE time_bucket >= toStartOfDay(now()) - INTERVAL {{ .Values.operatorCountry.lookbackDays }} DAY
+                     AND time_bucket <  toStartOfDay(now())
+                     AND environment = \'prod\' AND operator_id != \'\'
+                   GROUP BY operator_id, country
+                 )
+                 GROUP BY operator_id
+               )'
+    ))
+    LAYOUT(COMPLEX_KEY_HASHED())
+    LIFETIME({{ .Values.dictionary.refreshSeconds }});

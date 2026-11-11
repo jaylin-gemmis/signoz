@@ -10,6 +10,10 @@ dictionary:
   url: http://dal-prod.5gfafa.com:8080/api/v1/operators
   refreshSeconds: 86400
 
+# Operator → 主要國家 對照（Dictionary 2，create_url 的國家代理）：取近 N 天前端 session 的 GeoIP 算每家的主要國家
+operatorCountry:
+  lookbackDays: 7
+
 # MV TTL
 ttlDays: 90
 
