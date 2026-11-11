@@ -5,3 +5,4 @@ signoz/dashboards/
 check-dashboard-vars.sh
 # 本機產物：升級預檢輸出
 precheck-before.txt
+__pycache__/
