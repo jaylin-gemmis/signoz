@@ -30,7 +30,7 @@ for P in "${PODS[@]}"; do
 done
 
 echo; echo "=== 3. 服務帳號寫入（最近 3 分鐘）與 Distributed 轉送佇列"
-ch "${PODS[0]}" "SELECT user, count() AS inserts, countIf(exception_code != 0) AS failed, max(event_time) AS last FROM clusterAllReplicas('cluster', system.query_log) WHERE event_time > now() - INTERVAL 3 MINUTE AND type != 'QueryStart' AND query_kind = 'Insert' AND user != 'default' GROUP BY user FORMAT PrettyCompactMonoBlock"
+ch "${PODS[0]}" "SELECT user, count() AS inserts, countIf(exception_code != 0) AS failed, max(event_time) AS last FROM clusterAllReplicas('cluster', system.query_log) WHERE event_time > now() - INTERVAL 3 MINUTE AND type != 'QueryStart' AND query_kind = 'Insert' AND user NOT IN ('default', '') GROUP BY user FORMAT PrettyCompactMonoBlock"
 f=$(ch "${PODS[0]}" "SELECT countIf(exception_code != 0) FROM clusterAllReplicas('cluster', system.query_log) WHERE event_time > now() - INTERVAL 3 MINUTE AND type != 'QueryStart' AND query_kind = 'Insert' AND user = 'signoz'")
 n=$(ch "${PODS[0]}" "SELECT count() FROM clusterAllReplicas('cluster', system.query_log) WHERE event_time > now() - INTERVAL 3 MINUTE AND type = 'QueryFinish' AND query_kind = 'Insert' AND user = 'signoz'")
 [[ $n =~ ^[0-9]+$ && $n -gt 0 && $f == 0 ]] && ok "collector（signoz）持續寫入 ${n} 次、失敗 0" || ng "collector 寫入異常：成功 ${n}、失敗 ${f}"

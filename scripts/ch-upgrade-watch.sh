@@ -3,11 +3,11 @@
 #   1. 每顆的版本、uptime、compatibility（pin）、MergeTree part 格式設定（有 pin 時要維持舊版的值，才降得回去）
 #   2. 壞 part（detached_parts，排除手動 detach 的）、唯讀 replica、複製佇列錯誤、卡住的 mutation
 #   3. 沿用 ch-default-verify.sh 的 1–4（default 來源、跨 replica、collector 寫入與 Distributed 佇列、operator_country 字典）
-# 用法：bash scripts/ch-upgrade-watch.sh        PIN=25.5（預設；期望的 compatibility 值）
+# 用法：bash scripts/ch-upgrade-watch.sh        PIN=25.5（期望的 compatibility 值）；PIN=none＝已拔掉 pin（預設，2026-11-12 起）
 set -u
 NS=signoz
 PODS=(chi-signoz-cluster-0-0-0 chi-signoz-cluster-0-1-0)
-PIN=${PIN:-25.5}
+PIN=${PIN:-none}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ch() { kubectl -n $NS exec "$1" -c clickhouse -- clickhouse-client -q "$2" 2>&1; }
 fail=0
@@ -21,10 +21,12 @@ for P in "${PODS[@]}"; do
   read -r ver up compat <<<"$r"
   [[ $ver =~ ^[0-9]+\. ]] || { ng "連不上：$(head -c 200 <<<"$r")"; continue; }
   echo "  版本 ${ver}，uptime ${up}s"
-  [[ $compat == "$PIN" ]] && ok "compatibility=${compat}" || ng "compatibility=${compat:-（空）}，預期 ${PIN}：沒有 pin 時新版寫的 part 舊版讀不回來"
+  if [[ $PIN == none ]]; then [[ -z $compat ]] && ok "沒有 compatibility pin" || ng "compatibility=${compat}，pin 應已拔掉"
+  else [[ $compat == "$PIN" ]] && ok "compatibility=${compat}" || ng "compatibility=${compat:-（空）}，預期 ${PIN}：沒有 pin 時新版寫的 part 舊版讀不回來"; fi
   # 這幾個設定 25.5 沒有（查不到 = 舊版）；新版 + pin 時要等於舊版格式
   fmt=$(ch "$P" "SELECT name || '=' || value FROM system.merge_tree_settings WHERE name IN ('string_serialization_version','serialization_info_version','object_serialization_version','object_shared_data_serialization_version','dynamic_serialization_version','escape_variant_subcolumn_filenames') ORDER BY name FORMAT TSV" | tr '\n' ' ')
   if [[ -z ${fmt// } ]]; then ok "part 格式：舊版（沒有這些設定）"
+  elif [[ $PIN == none ]]; then ok "part 格式（無 pin，新版預設）：${fmt}"
   elif [[ $fmt == *"string_serialization_version=single_stream"* && $fmt == *"serialization_info_version=basic"* && $fmt == *"object_shared_data_serialization_version=map"* ]]; then ok "part 格式維持舊版：${fmt}"
   else ng "part 格式是新版：${fmt}（降版會讀不回來）"; fi
   # 讀不懂的 part 會以 broken*／unexpected* 移到 detached；ignored（開機時已被涵蓋）、clone（replica 重建）是正常殘留，平常就有

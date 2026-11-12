@@ -31,12 +31,12 @@ spec:
       default/max_query_size: "16777216"
       default/max_ast_elements: "1000000"
       default/max_expanded_ast_elements: "2000000"
-      # 升級 25.5 → 25.12 期間的降版保險：25.12 會把 default profile 的 compatibility 套到 MergeTree 設定，
-      # 新 part 維持 25.5 讀得懂的格式（string/JSON/Dynamic serialization 等）。2026-10-21 本機實測：
-      # 有 pin 時 25.12 寫的資料 25.5.6 讀得回來；沒 pin 時 25.5.6 開機把 part 判壞移到 detached，資料等於消失。
-      # 2026-11-11 再照線上路徑實測（25.5 建表 → 25.12+pin 接手寫入合併 → 退回 25.5）：0 壞 part、查詢結果不變。
-      # 在 25.5 上設這個是 no-op。兩顆都升完、觀察穩定後才拿掉，拿掉之後就不能再降版。
-      default/compatibility: "25.5"
+      # 2026-11-11～12 升級 25.5 → 25.12 期間曾設 default/compatibility: "25.5"（pin），讓 25.12 寫的 part 維持 25.5 讀得懂的格式、
+      # 可以退回 25.5（本機照線上路徑實測可行）。2026-11-12 觀察一天（凌晨 BI 排程、健康檢查都正常）後拿掉，
+      # 接著升 SigNoz 0.143（migrator 會在表上設 object_serialization_version='v3'，有沒有 pin 都會讓那些表無法降版）。
+      # 拿掉之後 ClickHouse 不能再降回 25.5。下次升 ClickHouse 大版本時，可以照同樣方式先 pin 再換 image（見 scripts/ch-compat/）。
+      # ⚠️ compatibility 只在 ClickHouse 啟動時套用：熱載入拿掉 pin 後，getSetting('compatibility')、part 格式、查詢預設值都還是舊的，
+      #   要重啟才生效（2026-11-12 線上與本機 25.12 都實測確認）。拿掉 pin 之後要一顆一顆重啟。
       # 服務帳號（signoz、bi_export）用的 profile：繼承 default，另外禁止建表時自訂 disk。
       # SETTINGS disk = disk(type='web'|'s3', endpoint='http://localhost:8123/?user=default&…') 會讓 ClickHouse 自己去打
       # 任意 URL（不受 remote_url_allow_hosts 限制），能借本機 default 的權限；有 CREATE TABLE 的帳號都做得到（本機 25.12 實測）。
@@ -219,7 +219,7 @@ spec:
       # 讀 signoz_* 的表、system.one、dictGet signoz_traces.operators，沒有 table function、沒有寫入。
       # 不給：DDL／INSERT／REMOTE／URL／S3（profile app_ro readonly=2 另外整個擋掉寫入）、query_log／processes 等看得到別人查詢的系統表。
       # 新版 SigNoz 若讀到其他系統表會報 497，查 query_log 確認用途後再補（不要整包複製 signoz 的清單）。
-      # 刻意會失效的 SigNoz 功能（要寫入或改結構；不要為了它們補權限）：Settings 保留期頁（讀 system.disks、ALTER MODIFY TTL）、
+      # 刻意會失效的 SigNoz 功能（要寫入或改結構；不要為了它們補權限）：Settings 保留期頁的修改（ALTER MODIFY TTL；頁面本身因下方 system.disks 兩欄可顯示）、
       #   把欄位加到 selected fields（ALTER ADD COLUMN／INDEX）、改 metrics metadata（INSERT）、logs JSON body promote、
       #   告警的 rule state history（寫 signoz_analytics；真要用告警時再評估「INSERT 單表」並換成沒有 readonly 的 profile）。
       #   logs JSON body 的 ListJSONIndexes 用 clusterAllReplicas（要 REMOTE），也不要給。
@@ -234,6 +234,9 @@ spec:
         - "GRANT SELECT ON system.databases"
         - "GRANT SELECT ON system.tables"
         - "GRANT SELECT ON system.columns"
+        # SigNoz 設定頁（預設分頁是保留期）開頁就讀 SELECT name, type FROM system.disks，被擋會整頁轉圈（0.149 實測）。
+        # 只給這兩欄：看不到路徑、空間；保留期頁改 TTL 仍會被 readonly=2 擋下。
+        - "GRANT SELECT(name, type) ON system.disks"
       # BI 每日匯出（bi-export-chart）：只讀 signoz_index_v3，s3() 寫出（目標主機由 remote_url_allow_hosts 限制）。
       bi_export/password_sha256_hex: "5ef14fc93e8974aff8830c11276a2ad594541edc2d7fa48c990fa75659dac0c8"
       bi_export/networks/ip:
