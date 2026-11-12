@@ -273,6 +273,11 @@ if has_user signoz_query; then   # 面對 SigNoz 使用者：只能讀；寫入�
   check signoz_query deny:452 "關掉查詢紀錄被拒" "SELECT 1 SETTINGS log_queries = 0"
   check signoz_query deny:452 "解除記憶體上限被拒" "SELECT 1 SETTINGS max_memory_usage = 0"
   fi
+  # 只改 SETTINGS、不碰資料，不用放在 readonly 檢查後面（2026-11-12 起）
+  check signoz_query ok "trace 查詢寫死的 10 GB 上限可用" "SELECT currentUser() SETTINGS distributed_product_mode = 'allow', max_memory_usage = 10000000000"
+  check signoz_query deny:452 "解除帳號合計記憶體上限被拒" "SELECT 1 SETTINGS max_memory_usage_for_user = 0"
+  check signoz_query deny:452 "max_untracked_memory 繞過記憶體上限被拒" "SELECT 1 SETTINGS max_untracked_memory = 1000000000000"
+  check signoz_query deny:452 "max_execution_time 超過 300 被拒" "SELECT 1 SETTINGS max_execution_time = 605"
   check signoz_query deny:497 "remote() 被拒" "$REMOTE_Q"
   check signoz_query deny:497 "url() 被拒" "$URL_Q"
   check signoz_query deny:497 "讀 query_log 被拒" "SELECT count() FROM system.query_log"

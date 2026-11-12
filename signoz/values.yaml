@@ -83,9 +83,12 @@ otelCollector:
             - kafka/traces
             - jaeger
 signoz:
-  # 2026-11-07 入侵後停機（trace-funnels 未驗證 SQL injection），升到修正版（≥0.142.1）前維持 0。
+  # 2026-11-07 入侵後停機（trace-funnels 未驗證 SQL injection，0.142.1 才修）；2026-11-12 升到 0.149、完成硬化（下方 env、
+  # CRD/clickhouse.yaml 的 app_ro）、換掉 SSO secret 與 API key 後重新開放，readiness 回到 chart 預設（/api/v1/health?live=1）。
+  # 要再關門但保留 port-forward 操作：readinessProbe.enabled=false＋customReadinessProbe 用 httpGet 打 port 1（永不 Ready → Service
+  # 沒有 endpoint），做法見 2026-11-11 的 git 紀錄；不用 tcpSocket（kubectl diff 會合併成兩種 handler 被判不合法）。
   # 不能只靠 kubectl scale：helm upgrade 會依這裡把 replica 拉回來。
-  replicaCount: 0
+  replicaCount: 1
   service:
     type: LoadBalancer
     annotations:
@@ -103,9 +106,7 @@ signoz:
   persistence:
     storageClass: ebs-sc-retain
     size: 20Gi
-  # 0.127 登入用 JWT，chart 不會自動產生密鑰，沒設時密鑰是空字串，任何人都能自己簽出合法 token（SigNoz issue #8400）。
-  # 密鑰放在 Secret signoz-jwt（手動建立，不進 git）；換密鑰 = 所有人重新登入。
-  # 0.143 起預設改用 opaque token，這個 env 就不再生效，升級後可以拿掉。
+  # 0.143 起登入改用 opaque token（存在 sqlite），原本 0.127 用的 JWT 密鑰 env 與 Secret signoz-jwt 已於 2026-11-12 移除。
   env:
     # query-service 改用只讀帳號 signoz_query（2026-11-11 拆帳號；權限見 CRD/clickhouse.yaml）。SigNoz 有「登入者可跑任意 SQL」的
     # 已知問題，這個連線的權限＝所有登入者的權限；collector／migrator 仍用 externalClickhouse 的 signoz（有 DDL）。
@@ -119,8 +120,16 @@ signoz:
           name: clickhouse-signoz-query
           key: password
     signoz_telemetrystore_clickhouse_dsn: "tcp://$(CLICKHOUSE_HOST):$(CLICKHOUSE_PORT)/?username=signoz_query&password=$(ZZ_CLICKHOUSE_QUERY_PASSWORD)"
-    signoz_tokenizer_jwt_secret:
-      valueFrom:
-        secretKeyRef:
-          name: signoz-jwt
-          key: secret
+    # 2026-11-12 0.149 原始碼審查＋本機實測後的硬化（環境變數規則：SIGNOZ_ 前綴、_ 分層、__ 代表字面底線）：
+    # pprof 預設開在 0.0.0.0:6060、無認證，叢集內任何 pod 都打得到（可長時間抓 profile 吃 CPU、拿內部結構指紋）。
+    signoz_pprof_enabled: false
+    # statsreporter 預設開：每 6 小時把 org 名稱、各元件數量、每位使用者的 name／email 送到 Segment（analytics.enabled 擋不住它），
+    # 啟動時還會去探 169.254.169.254。
+    signoz_statsreporter_enabled: false
+    signoz_analytics_enabled: false
+    # 請求可帶 timeout header（預設上限 600 秒），SigNoz 會以「秒數＋5」當 max_execution_time 送給 ClickHouse，
+    # 超過 signoz_query 的上限 300 就 452；壓在 290 秒，290＋5 ≤ 300。
+    signoz_apiserver_timeout_max: 290s
+    # 原始資料匯出（Logs／Traces 的 Download）預設排除在上面的 timeout 之外，自己用 10 分鐘 → 送 max_execution_time≈605 → 一律 452
+    # （本機實測）。把它移出排除清單（逗號分隔），改吃預設 60 秒／上限 290 秒；代價是超過這時間的大匯出會被中斷。
+    signoz_apiserver_timeout_excluded__routes: "/api/v1/logs/tail,/api/v3/logs/livetail"
