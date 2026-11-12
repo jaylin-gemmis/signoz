@@ -1,8 +1,7 @@
 ssl/*
 .DS_Store
-# 本機 dashboard 快照與操作腳本（JSON 快照很大、隨時重抓）
+# 本機 dashboard 快照與備份（JSON 快照很大、內含營運商清單）
 signoz/dashboards/
-check-dashboard-vars.sh
 # 本機產物：升級預檢輸出
 precheck-before.txt
 __pycache__/

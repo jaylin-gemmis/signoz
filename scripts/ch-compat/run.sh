@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ClickHouse 升版相容性測試（本機 docker，不碰叢集）。素材先用 export.sh 匯出到 $CH_COMPAT_DATA（預設 ~/ch-compat-data），
-# dashboard JSON 放 $CH_COMPAT_DATA/dash/（signoz/dashboards/dashboard-api.sh get <uuid> <檔> 的輸出）。
+# dashboard JSON 放 $CH_COMPAT_DATA/dash/：要 v1 格式（例如 signoz/dashboards/backup-before-0135-*/ 的備份；0.135 起的 v2 尚未支援）。
 #   A = OLD（線上現況）  B = NEW + compatibility 釘在 OLD 的版本  C = NEW 不釘
 # 用法：bash scripts/ch-compat/run.sh all          （= up → test → downgrade，任一步失敗就停、非 0 結束）
 #       bash scripts/ch-compat/run.sh up|test|downgrade|clean
@@ -44,7 +44,7 @@ up() {
   for f in schema.jsonl operators.native traces.native.gz logs.native.gz queries.native.gz PARAMS.tsv; do
     [[ -s $DATA/$f ]] || { echo "缺 $DATA/${f}，先跑 export.sh"; return 1; }
   done
-  compgen -G "$DATA/dash/*.json" >/dev/null || { echo "缺 $DATA/dash/*.json（dashboard-api.sh get 的輸出）"; return 1; }
+  compgen -G "$DATA/dash/*.json" >/dev/null || { echo "缺 $DATA/dash/*.json（v1 格式，例如 signoz/dashboards/backup-before-0135-*/ 的備份）"; return 1; }
   remove_ours "${NAMES[@]}" || return 1
   pin=$(docker run --rm --network none --entrypoint clickhouse "$OLD" local -q "SELECT splitByChar('.', version())[1] || '.' || splitByChar('.', version())[2]") || return 1
   mkdir -p "$DATA/cfg"

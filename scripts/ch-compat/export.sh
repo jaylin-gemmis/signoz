@@ -92,5 +92,5 @@ fetch queries.native.gz "查詢形狀" "SELECT uniqExact(normalizedQueryHash(que
 echo
 printf 'from\t%s\nhours\t%s\nsample\t%s\nlog_sample\t%s\n' "$FROM" "$HOURS" "$SAMPLE" "$LOG_SAMPLE" > "$OUT/PARAMS.tsv"
 ls -la "$OUT"
-echo "dashboard JSON 另外放到 $OUT/dash/（signoz/dashboards/dashboard-api.sh get <uuid> $OUT/dash/<名稱>.json）"
+echo "dashboard JSON 另外放到 $OUT/dash/（v1 格式，例如複製 signoz/dashboards/backup-before-0135-*/ 的備份；v2 尚未支援）"
 [[ $fail == 0 ]] && echo "完成：${OUT}（含真實資料，測完請刪）" || { echo "有項目失敗，看上面訊息"; exit 1; }

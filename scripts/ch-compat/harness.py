@@ -3,7 +3,8 @@
   A = 舊版（線上現況）   B = 新版 + compatibility 釘在舊版   C = 新版不釘
 比對項目：dashboard 手寫 SQL（全選／單選兩種變數情境）、SigNoz 實際送出的查詢形狀、BI 匯出查詢與 Parquet 檔、MV 目標表。
 降版測試：B／C 用新版重寫 part 後停機，同一份資料改用舊版啟動，看 part 能不能讀、結果是否與 A 相同。
-素材由 export.sh 產生，放在 $CH_COMPAT_DATA（預設 ~/ch-compat-data）；dashboard JSON 放 $CH_COMPAT_DATA/dash/*.json。
+素材由 export.sh 產生，放在 $CH_COMPAT_DATA（預設 ~/ch-compat-data）；dashboard JSON 放 $CH_COMPAT_DATA/dash/*.json，
+需要 v1 格式的 dashboard JSON（widgets[].query.clickhouse_sql、variables）：例如 signoz/dashboards/backup-before-0135-*/<uuid>.json（升 0.135 前的備份）。SigNoz 0.135 起 dashboard 改為 v2（Perses），harness 尚未支援 v2，下次要用前先補。
 安全：容器以 --network none 啟動（run.sh），只透過 docker exec 連線，而且只連帶本工具 label 的容器；
 重放的 SQL 來自線上 query_log（入侵期間也在內），網路隔離是主要防線，NETWORK_FN 過濾是第二道。
 任何差異、缺素材或步驟失敗都以非 0 結束。
@@ -192,7 +193,7 @@ def fmt_list(vals):
 
 def dashboard_cases(quiet=False):
     files = sorted(glob.glob(f"{DATA}/dash/*.json"))
-    if not files: sys.exit(f"{DATA}/dash/ 沒有 dashboard JSON（signoz/dashboards/dashboard-api.sh get 的輸出）")
+    if not files: sys.exit(f"{DATA}/dash/ 沒有 dashboard JSON（要 v1 格式，例如 signoz/dashboards/backup-before-0135-*/ 裡的備份）")
     top = {}
     for var, sql in {
         "Operator_id": "SELECT dictGet('signoz_traces.operators','operator_name', tuple(operator_id)) AS n FROM signoz_traces.session_funnel_5m WHERE operator_id != '' GROUP BY n ORDER BY count() DESC, n LIMIT 1",
