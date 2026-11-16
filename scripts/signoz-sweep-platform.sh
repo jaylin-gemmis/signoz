@@ -22,7 +22,8 @@ START_ISO=${START_ISO:-2026-11-07T05:00:00Z}
 # 11/07 kafka-ui 所在、IMDS 憑證被偷的節點與其角色
 NODE=${NODE:-ip-10-168-117-196.ap-southeast-1.compute.internal}
 NODE_ROLE=${NODE_ROLE:-sre-worker-nodes-eks-node-group-20260521085829688300000003}
-STOLEN_KEY=${STOLEN_KEY:-ASIA_REDACTED}
+# 被偷的 AccessKeyId 見事件報告，不寫進 repo（GitHub secret scanning 會報）；沒帶時 K6e 只查 CSR
+STOLEN_KEY=${STOLEN_KEY:-}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$HOME/incident-2026-11-07-evidence/sweep-platform-$(date -u +%Y%m%dT%H%M%SZ).txt}
 MASK="$(cd "$(dirname "$0")" && pwd)/mask-secrets.pl"   # 共用遮罩：密碼／token／長亂碼
