@@ -1,0 +1,44 @@
+# OTel Gateway 的 internal NLB：2026-12-16 起是 otel-gateway 唯一的對外入口，有正式流量，不能刪。
+#   (1) 前端：瀏覽器 → BytePlus CDN（otel.figoogoo.com）→ HAProxy → 這顆 :4318（SRE 12/16 把 HAProxy backend 從公網 NLB 改指這顆）
+#   (2) 後端：PlatformApi-Prod（帳號 708993007183 的 PROD VPC）經私網直打 http://<這顆 DNS>:4318
+# 只開 4318（OTLP HTTP）：上面兩個用戶端都只用 HTTP，沒有 gRPC 4317。
+#
+# 歷史：舊版 AWS cloud provider 不認 aws-load-balancer-scheme，service.yaml 原本建出的 NLB（a34b…）一直是公網、
+#   4317/4318 對 0.0.0.0/0。12/16 切換後 CloudWatch 只剩零星連線、沒有 client.address 的前端 span 約 0.05%（來源未查明），
+#   決定直接收掉：service.yaml（與 chart 的 templates/service.yaml）改 ClusterIP，用 JSON patch 改 type 刪掉公網 NLB。
+#
+# 誰連得到、為什麼固定子網、節點 SG 既有規則要另外核對：同 signoz/service-internal.yaml（三個公網子網裡的任何主機）。
+# 套用（本機預設 context 不是 sre-cluster，一定要帶 --context）：
+#   kubectl --context arn:aws:eks:ap-southeast-1:186048966175:cluster/sre-cluster diff -f otel-gateway/service-internal.yaml
+#   kubectl --context arn:aws:eks:ap-southeast-1:186048966175:cluster/sre-cluster apply -f otel-gateway/service-internal.yaml
+# 搬新帳號／新 cluster 時：這顆會跟著 cluster 消失。新 cluster 用 otel-gateway-chart 的 templates/service-internal.yaml 建
+#   （values.yaml 的 internalLoadBalancer.subnets／sourceRanges 改成新 VPC），HAProxy backend 與 PlatformApi 的 endpoint 都要改指新的 NLB。
+# 這份與 chart 的 templates/service-internal.yaml 要同步。
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-gateway-internal
+  namespace: signoz
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    # johnwick-public-a, johnwick-public-b, johnwick-public-c
+    service.beta.kubernetes.io/aws-load-balancer-subnets: subnet-0db0ce8319489c8d1,subnet-02a564f1b2c624852,subnet-08a28786c12ca7120
+spec:
+  type: LoadBalancer
+  loadBalancerSourceRanges:
+    - 10.168.0.0/19    # johnwick-public-a
+    - 10.168.32.0/19   # johnwick-public-b
+    - 10.168.64.0/19   # johnwick-public-c
+    # 注意：PlatformApi-Prod（帳號 708993007183，PROD VPC 10.139.0.0/16）2026-12-16 起直打這顆 NLB 的 4318，
+    #   但 10.139 刻意「不」列在這裡——實測不列也通（50/50 200），推測是靠 SRE 管的 sg-0625 那條
+    #   10.0.0.0/8 全 port 規則放行（未證實）。SRE 若收緊那條，PlatformApi 送 trace 會開始逾時 10 秒。
+    #   搬到新帳號後這顆 NLB 連同這段一起廢掉。
+  selector:
+    app: otel-gateway
+  ports:
+    - name: otlp-http
+      port: 4318
+      protocol: TCP
+      targetPort: 4318

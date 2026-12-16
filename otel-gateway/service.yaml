@@ -3,11 +3,11 @@ kind: Service
 metadata:
   name: otel-gateway
   namespace: signoz
-  annotations:
-    service.beta.kubernetes.io/aws-load-balancer-type: nlb
-    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+  # 2026-12-16 起只給叢集內用：外部入口改走 otel-gateway/service-internal.yaml 的 internal NLB
+  # （HAProxy 的 otel.figoogoo.com backend 與 PlatformApi-Prod 都打那顆）。原本的 LoadBalancer 因 scheme
+  # annotation 只有 LBC 認得，從建立起就是公網 NLB（a34b…，4317/4318 對 0.0.0.0/0），已改 ClusterIP 收掉。
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app: otel-gateway
   ports:

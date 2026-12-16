@@ -4,7 +4,8 @@ metadata:
   name: otel-gateway
   namespace: {{ .Release.Namespace }}
 spec:
-  type: NodePort
+  # 只給叢集內用；外部入口是 templates/service-internal.yaml 的 internal NLB（2026-12-16 起）。
+  type: ClusterIP
   selector:
     app: otel-gateway
   ports:

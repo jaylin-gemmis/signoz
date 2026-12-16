@@ -1,7 +1,9 @@
 replicaCount: 2
 
 image:
-  collector: otel/opentelemetry-collector-contrib:0.129.1
+  # 2026-12-16 由 0.129.1 升級：修 GHSA-vf52-ppm4-c35w（zstd 解壓免認證記憶體耗盡，0.165.0 修）。
+  # 跨版要注意的破壞性變更已在 templates/configmap.yaml 處理：kafka exporter 設定改寫、geoip 欄位改回舊名。
+  collector: otel/opentelemetry-collector-contrib:0.167.0
   awsCli: amazon/aws-cli:2.27.31
 
 # request 照實際用量（2026-10 Prometheus 7 天：單 pod CPU ≤ 0.52 核、記憶體 ≤ 637Mi，常態 ~130Mi），
@@ -43,6 +45,24 @@ kafka:
 clientIpHeaders:
   - by-connecting-ip   # BytePlus CDN（2026-08-26 起）
   - cf-connecting-ip   # CloudFlare（切回時自動接上）
+
+# Internal NLB：otel-gateway 唯一的對外入口（CDN→HAProxy 的 otel.figoogoo.com backend、PlatformApi-Prod 都打這顆 :4318）。
+# 對應 plain 的 otel-gateway/service-internal.yaml，兩份要同步。搬新 cluster 時 subnets／sourceRanges 改成新 VPC 的值，
+# 建好後把新 NLB 的 DNS 給 SRE（HAProxy backend）與 PlatformApi（OTLP endpoint）。
+internalLoadBalancer:
+  enabled: true
+  # NLB 放在哪些子網（aws-load-balancer-subnets）。留空就交給 controller 依子網標籤自動挑。
+  subnets:
+    - subnet-0db0ce8319489c8d1   # johnwick-public-a
+    - subnet-02a564f1b2c624852   # johnwick-public-b
+    - subnet-08a28786c12ca7120   # johnwick-public-c
+  # 允許連進來的來源網段（loadBalancerSourceRanges），不可留空。
+  # PlatformApi-Prod（10.139.0.0/16）刻意沒列：目前靠 SRE 的 sg-0625 10.0.0.0/8 規則放行（推測，見 plain 檔註解）。
+  # 新 cluster 要把後端網段直接列進來，不要再靠節點 SG：若改由 AWS Load Balancer Controller 建 NLB，NLB 自己會掛 SG，節點 SG 規則就不管用了。
+  sourceRanges:
+    - 10.168.0.0/19   # johnwick-public-a
+    - 10.168.32.0/19  # johnwick-public-b
+    - 10.168.64.0/19  # johnwick-public-c
 
 # Memory limiter
 memoryLimiter:

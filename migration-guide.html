@@ -64,8 +64,9 @@
 <div class="card">
   <div class="arch-box">
     <span class="arch-node">Frontend</span><span class="arch-arrow">&rarr;</span>
+    <span class="arch-node">CDN (BytePlus)</span><span class="arch-arrow">&rarr;</span>
     <span class="arch-node">HAProxy</span><span class="arch-arrow">&rarr;</span>
-    <span class="arch-node">NodePort</span><span class="arch-arrow">&rarr;</span>
+    <span class="arch-node">Internal NLB :4318</span><span class="arch-arrow">&rarr;</span>
     <span class="arch-node">OTel Gateway</span><span class="arch-arrow">&rarr;</span>
     <span class="arch-node">Kafka</span><span class="arch-arrow">&rarr;</span>
     <span class="arch-node">OTel Collector</span><span class="arch-arrow">&rarr;</span>
@@ -76,7 +77,7 @@
 
 <table>
   <tr><th>Component</th><th>Image / Version</th><th>Replicas</th><th>Deployment</th></tr>
-  <tr><td>OTel Gateway</td><td><code>otel/opentelemetry-collector-contrib:0.129.1</code></td><td>2</td><td>Helm: <code>otel-gateway-chart</code></td></tr>
+  <tr><td>OTel Gateway</td><td><code>otel/opentelemetry-collector-contrib:0.167.0</code></td><td>2</td><td>Helm: <code>otel-gateway-chart</code></td></tr>
   <tr><td>OTel Collector</td><td>SigNoz Helm <code>v0.127.1</code></td><td>2</td><td>Helm: <code>signoz/signoz</code></td></tr>
   <tr><td>ClickHouse</td><td><code>clickhouse/clickhouse-server:25.5.6</code></td><td>1 shard x 2 replicas</td><td>CRD: <code>clickhouse.yaml</code></td></tr>
   <tr><td>ZooKeeper</td><td><code>pravega/zookeeper:0.2.15</code></td><td>3</td><td>CRD: <code>zookeeper.yaml</code></td></tr>
@@ -114,9 +115,10 @@
   <li><code>signoz</code> namespace created</li>
   <li>IRSA ServiceAccount for S3 access (GeoIP mmdb download)</li>
   <li>Kafka broker address and topics created</li>
-  <li>Node capacity: 2x ClickHouse (2.5C+12Gi), 2x Gateway (500m+1Gi), 3x ZK, 1x SigNoz (500m+3Gi)</li>
-  <li>HAProxy routing to OTel Gateway NodePort with <code>cf-connecting-ip</code> header</li>
-  <li>DNS <code>otel.figoogoo.com</code> pointing to new cluster</li>
+  <li>Node capacity: 2x ClickHouse (2.5C+12Gi), 2x Gateway (250m+512Mi requests), 3x ZK, 1x SigNoz (500m+3Gi)</li>
+  <li>HAProxy routing to the OTel Gateway internal NLB (<code>otel-gateway-internal</code>, HTTP 4318) with the CDN client-IP header (<code>by-connecting-ip</code> for BytePlus)</li>
+  <li>Subnets for the internal NLB and the source CIDRs allowed to reach it (HAProxy, backend services such as PlatformApi)</li>
+  <li><code>otel.figoogoo.com</code> stays on the CDN; only the HAProxy backend changes to the new internal NLB (Phase 8)</li>
   <li><code>dal-prod.5gfafa.com</code> DNS resolvable from cluster (for Operator Dictionary)</li>
 </ul>
 
@@ -156,8 +158,10 @@ helm install clickhouse-init ./clickhouse-init-chart -n signoz</code></pre>
   <tr><td><code>geoip.s3Path</code></td><td>GeoLite2 mmdb S3 location</td><td><code>s3://john-sre-openobserve-data-186048966175/geoip/GeoLite2-City.mmdb</code></td></tr>
   <tr><td><code>geoip.awsRegion</code></td><td>S3 bucket region</td><td><code>ap-southeast-1</code></td></tr>
   <tr><td><code>serviceAccount.irsaRoleArn</code></td><td>IRSA role for S3 access</td><td><code>arn:aws:iam::186048966175:role/signoz-irsa-role</code></td></tr>
-  <tr><td><code>clientIpHeader</code></td><td>HAProxy client IP header</td><td><code>cf-connecting-ip</code></td></tr>
-  <tr><td><code>image.collector</code></td><td>OTel Collector image</td><td><code>otel/opentelemetry-collector-contrib:0.129.1</code></td></tr>
+  <tr><td><code>clientIpHeaders</code></td><td>CDN client-IP headers, tried in order</td><td><code>by-connecting-ip</code>, <code>cf-connecting-ip</code></td></tr>
+  <tr><td><code>image.collector</code></td><td>OTel Collector image</td><td><code>otel/opentelemetry-collector-contrib:0.167.0</code></td></tr>
+  <tr><td><code>internalLoadBalancer.subnets</code></td><td>Subnets for the internal NLB (<strong>must change per VPC</strong>)</td><td><code>subnet-0db0ce8319489c8d1</code>, <code>subnet-02a564f1b2c624852</code>, <code>subnet-08a28786c12ca7120</code></td></tr>
+  <tr><td><code>internalLoadBalancer.sourceRanges</code></td><td>CIDRs allowed to reach the NLB (<strong>must change per VPC</strong>, cannot be empty)</td><td><code>10.168.0.0/19</code>, <code>10.168.32.0/19</code>, <code>10.168.64.0/19</code></td></tr>
 </table>
 
 <h3>clickhouse-init-chart/values.yaml</h3>
@@ -407,7 +411,8 @@ signoz:
 <p class="file-ref">Chart: <code>otel-gateway-chart/</code></p>
 
 <div class="card info">
-<p>This Helm chart handles everything: ServiceAccount (IRSA), ConfigMap, Deployment (with GeoIP init container), and NodePort Service. All environment-specific values are parameterized.</p>
+<p>This Helm chart handles everything: ServiceAccount (IRSA), ConfigMap, Deployment (with GeoIP init container), a ClusterIP Service for in-cluster use, and the internal NLB <code>otel-gateway-internal</code> (HTTP 4318) that HAProxy and backend services send to. All environment-specific values are parameterized.</p>
+<p>The old cluster is deployed with <code>kubectl apply -f otel-gateway/</code>; <code>otel-gateway/</code> and this chart are kept in sync until the migration, after which the chart is the only source.</p>
 </div>
 
 <pre><code># Update values if needed
@@ -418,7 +423,15 @@ helm install otel-gateway ./otel-gateway-chart -n signoz
 
 # Verify
 kubectl get pods -n signoz | grep otel-gateway
-kubectl logs &lt;otel-gateway-pod&gt; -n signoz -c download-geoip</code></pre>
+kubectl logs &lt;otel-gateway-pod&gt; -n signoz -c download-geoip
+
+# Internal NLB: get its DNS name, then check in EC2 &rarr; Load Balancers that Scheme = internal
+kubectl get svc otel-gateway-internal -n signoz -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'</code></pre>
+
+<div class="card warn">
+<h4>Internal NLB must really be internal</h4>
+<p>The old cluster's first gateway NLB was created internet-facing because the in-tree cloud provider ignored the <code>aws-load-balancer-scheme</code> annotation. The chart sets both the in-tree and the AWS Load Balancer Controller annotations, but confirm the Scheme in the AWS console after install. <code>internalLoadBalancer.sourceRanges</code> cannot be empty (the chart fails to render).</p>
+</div>
 
 <div class="card danger">
 <h4>IRSA Requirement</h4>
@@ -430,26 +443,33 @@ kubectl logs &lt;otel-gateway-pod&gt; -n signoz -c download-geoip</code></pre>
 <pre><code>replicaCount: 2
 
 image:
-  collector: otel/opentelemetry-collector-contrib:0.129.1
+  # 2026-12-16 由 0.129.1 升級：修 GHSA-vf52-ppm4-c35w（zstd 解壓免認證記憶體耗盡，0.165.0 修）。
+  # 跨版要注意的破壞性變更已在 templates/configmap.yaml 處理：kafka exporter 設定改寫、geoip 欄位改回舊名。
+  collector: otel/opentelemetry-collector-contrib:0.167.0
   awsCli: amazon/aws-cli:2.27.31
 
+# request 照實際用量（2026-10 Prometheus 7 天：單 pod CPU ≤ 0.52 核、記憶體 ≤ 637Mi，常態 ~130Mi），
+# 只影響共用 node 的排程佔位。limit 刻意不動：memoryLimiter（1800/400 MiB）是配 2Gi 設計的，降 limit 要一起改。
 resources:
   requests:
-    cpu: 500m
-    memory: 1Gi
+    cpu: 250m
+    memory: 512Mi
   limits:
     cpu: 1
     memory: 2Gi
 
+# IRSA ServiceAccount
 serviceAccount:
   name: signoz-s3-reader
   irsaRoleArn: arn:aws:iam::186048966175:role/signoz-irsa-role
 
+# GeoIP S3
 geoip:
   s3Path: s3://john-sre-openobserve-data-186048966175/geoip/GeoLite2-City.mmdb
   awsRegion: ap-southeast-1
   databaseFile: GeoLite2-City.mmdb
 
+# Kafka
 kafka:
   brokers:
     - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
@@ -461,15 +481,43 @@ kafka:
     compression: lz4
     maxMessageBytes: 5242880
 
-clientIpHeader: cf-connecting-ip
+# 真實 client IP 的來源 header，依序嘗試（insert 語意：前一個抓到就不覆寫）。
+# 只放 CDN 自己蓋上的 header（只有當前在前面的那個 CDN 的值可信，另一個可被 client 偽造）。X-Forwarded-For / X-Real-IP 經 BytePlus 回源後
+# 只剩節點 IP（2026-09-09 實測），不可用。
+clientIpHeaders:
+  - by-connecting-ip   # BytePlus CDN（2026-08-26 起）
+  - cf-connecting-ip   # CloudFlare（切回時自動接上）
 
+# Internal NLB：otel-gateway 唯一的對外入口（CDN→HAProxy 的 otel.figoogoo.com backend、PlatformApi-Prod 都打這顆 :4318）。
+# 對應 plain 的 otel-gateway/service-internal.yaml，兩份要同步。搬新 cluster 時 subnets／sourceRanges 改成新 VPC 的值，
+# 建好後把新 NLB 的 DNS 給 SRE（HAProxy backend）與 PlatformApi（OTLP endpoint）。
+internalLoadBalancer:
+  enabled: true
+  # NLB 放在哪些子網（aws-load-balancer-subnets）。留空就交給 controller 依子網標籤自動挑。
+  subnets:
+    - subnet-0db0ce8319489c8d1   # johnwick-public-a
+    - subnet-02a564f1b2c624852   # johnwick-public-b
+    - subnet-08a28786c12ca7120   # johnwick-public-c
+  # 允許連進來的來源網段（loadBalancerSourceRanges），不可留空。
+  # PlatformApi-Prod（10.139.0.0/16）刻意沒列：目前靠 SRE 的 sg-0625 10.0.0.0/8 規則放行（推測，見 plain 檔註解）。
+  # 新 cluster 要把後端網段直接列進來，不要再靠節點 SG：若改由 AWS Load Balancer Controller 建 NLB，NLB 自己會掛 SG，節點 SG 規則就不管用了。
+  sourceRanges:
+    - 10.168.0.0/19   # johnwick-public-a
+    - 10.168.32.0/19  # johnwick-public-b
+    - 10.168.64.0/19  # johnwick-public-c
+
+# Memory limiter
 memoryLimiter:
   limitMib: 1800
   spikeLimitMib: 400
 
+# Batch
 batch:
   sendBatchSize: 5000
-  timeout: 5s</code></pre>
+  timeout: 5s
+
+futureTimestampGuard:
+  toleranceNano: 3600000000000</code></pre>
 </details>
 
 <!-- Phase 5 -->
@@ -566,16 +614,14 @@ kafka-topics.sh --bootstrap-server kafka-cluster-kafka-bootstrap.kafka.svc.clust
 <!-- Phase 8 -->
 <h2 id="phase8">Phase 8: DNS &amp; HAProxy <span class="badge badge-sre">SRE</span></h2>
 <p>After all components are running, provide SRE with:</p>
-<pre><code># Get NodePort
-kubectl get svc otel-gateway -n signoz</code></pre>
+<pre><code># Get the internal NLB DNS name
+kubectl get svc otel-gateway-internal -n signoz -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'</code></pre>
 <p>Tell SRE:</p>
 <div class="card">
 <ul>
-  <li>OTel Gateway HTTP NodePort: <strong>the port mapped to 4318</strong> (e.g. 31244)</li>
-  <li>OTel Gateway gRPC NodePort: <strong>the port mapped to 4317</strong> (e.g. 31179)</li>
-  <li>Frontend uses HTTP, so primary routing is to the <strong>HTTP NodePort</strong></li>
-  <li>HAProxy must forward <code>cf-connecting-ip</code> header with real client IP</li>
-  <li>Point DNS <code>otel.figoogoo.com</code> to new cluster nodes</li>
+  <li>HAProxy backend for <code>otel.figoogoo.com</code>: <strong>&lt;internal NLB DNS&gt;:4318</strong> (plain HTTP; only OTLP/HTTP is exposed, no gRPC)</li>
+  <li>HAProxy must pass the CDN client-IP header (<code>by-connecting-ip</code> for BytePlus) through unchanged</li>
+  <li>Backend services that send OTLP directly (e.g. PlatformApi-Prod) must switch their endpoint to <strong>http://&lt;internal NLB DNS&gt;:4318</strong>, and their CIDR must be listed in <code>internalLoadBalancer.sourceRanges</code> before install. Do not rely on a node security group rule: if the AWS Load Balancer Controller builds the NLB, the NLB has its own security group and node rules no longer apply.</li>
 </ul>
 </div>
 
@@ -668,6 +714,8 @@ resource "helm_release" "otel_gateway" {
   name      = "otel-gateway"
   chart     = "./otel-gateway-chart"
   namespace = "signoz"
+  # Chart defaults are the OLD cluster's subnets / CIDRs: edit internalLoadBalancer.* in values.yaml first
+  values    = [file("otel-gateway-chart/values.yaml")]
   depends_on = [helm_release.signoz]
 }
 
@@ -875,9 +923,13 @@ aws configure set aws_session_token &lt;...&gt; --profile &lt;mfa-profile&gt;</c
 
 <div class="card info">
 <h4>Safe Deployment</h4>
-<pre><code># Update configmap then rolling restart
+<pre><code># Old cluster (kubectl-managed): update configmap then rolling restart
 kubectl apply -f otel-gateway/configmap.yaml
 kubectl rollout restart deployment otel-gateway -n signoz
+kubectl rollout status deployment otel-gateway -n signoz
+
+# New cluster (helm-managed): a configmap change rolls the pods automatically (checksum/config annotation)
+helm upgrade otel-gateway ./otel-gateway-chart -n signoz
 kubectl rollout status deployment otel-gateway -n signoz</code></pre>
 </div>
 

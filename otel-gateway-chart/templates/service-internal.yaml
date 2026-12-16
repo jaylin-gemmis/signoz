@@ -1,0 +1,37 @@
+{{- /* 對應 plain 的 otel-gateway/service-internal.yaml，兩份要同步（說明與歷史寫在 plain 那份）。 */ -}}
+{{- if .Values.internalLoadBalancer.enabled }}
+{{- if not .Values.internalLoadBalancer.sourceRanges }}
+{{- fail "internalLoadBalancer.sourceRanges 不能是空的：沒有 sourceRanges 的 NLB 會對整個 VPC（含 peering）開放" }}
+{{- end }}
+{{- range .Values.internalLoadBalancer.sourceRanges }}
+{{- if not . }}
+{{- fail "internalLoadBalancer.sourceRanges 不能有空字串" }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-gateway-internal
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    # type: nlb + internal: "true" 給 in-tree AWS cloud provider；scheme 給 AWS Load Balancer Controller。
+    # 只有前者的話 LBC 會忽略，只有後者的話 in-tree 會建出公網 NLB（舊 a34b 就是這樣）。
+    # 新 cluster 裝完一定要到 EC2 → Load Balancers 確認這顆的 Scheme 是 internal。
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    {{- with .Values.internalLoadBalancer.subnets }}
+    service.beta.kubernetes.io/aws-load-balancer-subnets: {{ join "," . }}
+    {{- end }}
+spec:
+  type: LoadBalancer
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.internalLoadBalancer.sourceRanges | nindent 4 }}
+  selector:
+    app: otel-gateway
+  ports:
+    - name: otlp-http
+      port: 4318
+      protocol: TCP
+      targetPort: 4318
+{{- end }}

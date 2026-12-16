@@ -22,15 +22,28 @@ data:
       # 所以 CDN 在 BytePlus / CloudFlare 之間切換時 GeoIP 不會斷。
       # 注意：只有「當前在前面的 CDN」的 header 可信；另一個 CDN 的同名 header 會被原樣放行，
       # client 可自帶偽造值（影響國家分佈的資料品質，非安全問題）。
+      # 第一步先刪掉 client 自帶在 span/log 屬性裡的 client.address：insert 只在屬性不存在時寫入，
+      # 不先刪的話 client 塞一個假 IP 就能蓋過 CDN header（2026-12-16 實測），GeoIP 也跟著用假 IP。
       # 不用 X-Forwarded-For / X-Real-IP：經 BytePlus 回源後只剩節點 IP（2026-09-09 實測）。
       attributes/extract-ip:
         actions:
+          - key: client.address
+            action: delete
           - key: client.address
             from_context: by-connecting-ip
             action: insert
           - key: client.address
             from_context: cf-connecting-ip
             action: insert
+      # 先清掉 client 自帶的 semconv 名稱 geo 屬性：下面 cleanup-geo 會把這兩個欄位改名成舊名，
+      # 不先清的話，client 自帶的值會蓋掉 GeoIP 查到的結果（rollback 到 0.129.1 時一定會），
+      # 查不到 IP 時也會被當成正式欄位寫進舊名。
+      attributes/drop-client-geo:
+        actions:
+          - key: geo.country.iso_code
+            action: delete
+          - key: geo.region.iso_code
+            action: delete
       # 用 client IP 查詢 GeoIP 資訊
       geoip:
         context: record
@@ -39,9 +52,27 @@ data:
         providers:
           maxmind:
             database_path: /geoip/GeoLite2-City.mmdb
-      # 移除不需要的 geo 欄位
+      # 移除不需要的 geo 欄位，並把 0.130 起改成 semconv 的欄位名稱改回舊名。
+      # 舊名是下游契約：clickhouse-init-chart 的 MV、SigNoz dashboard、BI parquet 都讀
+      # geo.country_iso_code / geo.region_iso_code（0.130 起 geoip 改輸出 geo.country.iso_code 等）。
+      # upsert：geoip 查到的值蓋掉 client 自帶的同名舊名屬性（跟 0.129 時 geoip 直接寫舊名的行為一致）；
+      # 來源屬性不存在（查不到 IP；client 自帶的已在 drop-client-geo 清掉）時 attributes processor 不做事。
+      # 之後若要全面改用 semconv 名稱，要先改 MV／dashboard／BI，再拿掉這段。
       attributes/cleanup-geo:
         actions:
+          - key: geo.country_iso_code
+            from_attribute: geo.country.iso_code
+            action: upsert
+          - key: geo.region_iso_code
+            from_attribute: geo.region.iso_code
+            action: upsert
+          - key: geo.country.iso_code
+            action: delete
+          - key: geo.region.iso_code
+            action: delete
+          - key: geo.continent.code
+            action: delete
+          # 舊名也照刪：讓這份 config 在 0.129.1 上跑出來的結果也一樣（rollback 只退 image、滾動更新中舊 pod 重啟讀到新 config 都安全）
           - key: geo.continent_code
             action: delete
           - key: geo.location.lat
@@ -75,26 +106,31 @@ data:
           datapoint:
             - 'time_unix_nano > UnixNano(Now()) + 3600000000000'
     exporters:
+      # 0.148 起 kafka exporter 移除頂層 topic／encoding，要寫在 traces／logs／metrics 底下；
+      # 底層 client 0.135 起預設 franz-go、0.144 移除 Sarama（max_message_bytes 是壓縮前大小；無 key 的訊息改為黏著分區）。
       kafka/traces:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
-        topic: signoz-traces-v1
-        encoding: otlp_proto
+        traces:
+          topic: signoz-traces-v1
+          encoding: otlp_proto
         producer:
           compression: lz4
           max_message_bytes: 5242880
       kafka/logs:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
-        topic: signoz-logs-v1
-        encoding: otlp_proto
+        logs:
+          topic: signoz-logs-v1
+          encoding: otlp_proto
         producer:
           max_message_bytes: 5242880
       kafka/metrics:
         brokers:
           - kafka-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
-        topic: signoz-metrics-v1
-        encoding: otlp_proto
+        metrics:
+          topic: signoz-metrics-v1
+          encoding: otlp_proto
         producer:
           max_message_bytes: 5242880
     extensions:
@@ -105,11 +141,11 @@ data:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
+          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, attributes/drop-client-geo, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/traces]
         logs:
           receivers: [otlp]
-          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, geoip, attributes/cleanup-geo, batch]
+          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, attributes/drop-client-geo, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/logs]
         metrics:
           receivers: [otlp]

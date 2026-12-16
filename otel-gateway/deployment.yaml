@@ -5,6 +5,12 @@ metadata:
   namespace: signoz
 spec:
   replicas: 2
+  # 新 pod 通過 readiness 之前不移除任何舊 pod（預設 25% 在 replicas>=4 時會先砍一個）
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: otel-gateway
@@ -26,7 +32,7 @@ spec:
               mountPath: /geoip
       containers:
         - name: collector
-          image: otel/opentelemetry-collector-contrib:0.129.1
+          image: otel/opentelemetry-collector-contrib:0.167.0
           args:
             - --config=/conf/config.yaml
           ports:
@@ -47,6 +53,13 @@ spec:
               path: /
               port: 13133
             initialDelaySeconds: 10
+          # 沒有 readiness 的話容器一啟動就算 ready，新 pod 起不來時滾動更新仍會砍掉舊 pod。
+          # health_check 要等所有 pipeline 都啟動完才回 200。
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 5
           volumeMounts:
             - name: config
               mountPath: /conf

@@ -5,6 +5,12 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  # 新 pod 通過 readiness 之前不移除任何舊 pod（預設 25% 在 replicas>=4 時會先砍一個）
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: otel-gateway
@@ -12,6 +18,9 @@ spec:
     metadata:
       labels:
         app: otel-gateway
+      annotations:
+        # configmap 內容一改，pod template 就跟著變、自動滾動更新（plain 版要手動 rollout restart）
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
       initContainers:
@@ -45,6 +54,13 @@ spec:
               path: /
               port: 13133
             initialDelaySeconds: 10
+          # 沒有 readiness 的話容器一啟動就算 ready，新 pod 起不來時滾動更新仍會砍掉舊 pod。
+          # health_check 要等所有 pipeline 都啟動完才回 200。
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 5
           volumeMounts:
             - name: config
               mountPath: /conf
