@@ -89,11 +89,10 @@ signoz:
   # 沒有 endpoint），做法見 2026-11-11 的 git 紀錄；不用 tcpSocket（kubectl diff 會合併成兩種 handler 被判不合法）。
   # 不能只靠 kubectl scale：helm upgrade 會依這裡把 replica 拉回來。
   replicaCount: 1
+  # 2026-12-09 起只給叢集內用：外部入口改走 signoz/service-internal.yaml 的 internal NLB（HAProxy 接這顆）。
+  # 原本的 LoadBalancer 因 scheme annotation 只有 LBC 認得，從建立起就是公網 NLB，已改 ClusterIP 收掉。
   service:
-    type: LoadBalancer
-    annotations:
-      service.beta.kubernetes.io/aws-load-balancer-type: nlb
-      service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    type: ClusterIP
   # 實際用量很小（2026-10 Prometheus 7 天：CPU ≤ 0.01 核、記憶體 ≤ 116Mi），
   # 原本 3Gi request 在 node 上白佔排程空間。limit 留 2Gi 給大範圍 dashboard 查詢的尖峰。
   resources:

@@ -1,0 +1,54 @@
+# SigNoz UI 的 internal NLB（給 HAProxy 走內網接；取代 helm 建的公網 NLB `svc/signoz`）。
+# 背景：values.yaml 的 aws-load-balancer-scheme 只有 AWS LB Controller 認得；叢集用的是舊版 AWS cloud provider
+#       （EKS 上由 cloud-controller-manager 執行，即過去的 in-tree 邏輯），它只認 aws-load-balancer-internal，
+#       所以原本的 NLB 從建立起就是 internet-facing（2026-11-27 實測）。scheme 建立後不能改，只能另建一個 Service。
+# 兩種 annotation 都寫：舊版 provider 看 internal、LBC 看 scheme，換哪種控制器都不會建成對外。
+# 只開 8080：8085（內部 API）、4320（OpAMP）只給叢集內用，不經 LB。
+#
+# 誰連得到：「HAProxy 所在三個公網子網（johnwick-public-a/b/c）裡的任何主機」，不只 HAProxy。
+#   - 不寫 HAProxy 個別 IP：HAProxy 機器會被替換、內網 IP 會變（2026-12-08 SRE 給的 5 個 IP 有 3 個已不存在）。
+#   - 用 aws-load-balancer-subnets 把 NLB 固定放在這三個公網子網：provider 會另外以「NLB 所在子網的 CIDR」開健康檢查規則
+#     （與流量同一個 NodePort），不固定的話 NLB 可能落在私有子網，私有子網的主機也能直連 NodePort。
+#     固定後健康檢查 CIDR＝source ranges，provider 為這顆 NLB 新增的規則就只放行這三個 /19。scheme 仍是 internal（只有內網 IP）。
+#   - 但節點 SG 上「既有」的規則不受這裡控制（例如 EKS cluster SG 的 self-ingress 讓同 SG 的節點互通、或有人手動開了 NodePort 範圍）。
+#     套用後要看節點所有 SG 對新 NodePort 的實際放行範圍，並從私有子網的主機實測連不到，才算隔離完成。
+#
+# 名稱刻意不以 signoz 開頭：同 namespace 的 pod 會被注入 <SERVICE>_SERVICE_HOST 之類的環境變數，
+#   SigNoz 會把 SIGNOZ_* 環境變數當設定讀，避免多出一組 SIGNOZ_INTERNAL_*。
+#
+# 前置：SRE 已拿掉 clickhouse-nodes 多出來的 SG 叢集標籤（否則 SyncLoadBalancerFailed，NLB 建了也過不了健康檢查）。
+# 套用（本機預設 context 不是 sre-cluster，一定要帶 --context）：
+#   kubectl --context arn:aws:eks:ap-southeast-1:186048966175:cluster/sre-cluster diff -f signoz/service-internal.yaml
+#   kubectl --context arn:aws:eks:ap-southeast-1:186048966175:cluster/sre-cluster apply -f signoz/service-internal.yaml
+# 之後（2026-12-09 已建，DNS a0500e5b80a6748a8ab714865ceafb73-…，NodePort 30335）：SRE 把 signoz.dolanla.com 的
+#       HAProxy backend 改成這顆 NLB 的 DNS:8080，確認 backend 是 UP 後收掉舊的公網 NLB（svc/signoz）：
+#       用同一個 JSON patch 移除 loadBalancerSourceRanges 並改 type: ClusterIP（先 --dry-run=server）。
+#       兩步分開做會讓舊 NLB 在中間短暫回到 0.0.0.0/0；只改 type 不移除 sourceRanges 預期會被 API 驗證擋下
+#       （sourceRanges 只允許用在 LoadBalancer；helm 的三方合併也不會替你移除這個不是它設的欄位）。values.yaml 已同步成 ClusterIP，下次 helm upgrade 不會再建回來。
+apiVersion: v1
+kind: Service
+metadata:
+  name: internal-lb-signoz-ui
+  namespace: signoz
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    # johnwick-public-a, johnwick-public-b, johnwick-public-c
+    service.beta.kubernetes.io/aws-load-balancer-subnets: subnet-0db0ce8319489c8d1,subnet-02a564f1b2c624852,subnet-08a28786c12ca7120
+spec:
+  type: LoadBalancer
+  loadBalancerSourceRanges:
+    - 10.168.0.0/19    # johnwick-public-a
+    - 10.168.32.0/19   # johnwick-public-b
+    - 10.168.64.0/19   # johnwick-public-c
+  # 與 chart 0.149.0 的 svc/signoz 相同
+  selector:
+    app.kubernetes.io/name: signoz
+    app.kubernetes.io/instance: signoz
+    app.kubernetes.io/component: signoz
+  ports:
+    - name: http
+      port: 8080
+      protocol: TCP
+      targetPort: http
