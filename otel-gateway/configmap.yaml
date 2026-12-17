@@ -90,6 +90,23 @@ data:
         check_interval: 1s
         limit_mib: 1800
         spike_limit_mib: 400
+      # service.name 允許名單：不符合的 span／log／metric 靜默丟棄（client 仍收到 200，看不出被擋）。
+      # 目的是清掉掃描器、自取名稱的探測（11/24 pentest-recon-check、12/12 figoogoo-probe 等），
+      # 不是認證：game 的 service.name 在公開 JS 裡看得到，照抄就能通過。
+      # 沒帶 service.name 的也會被丟（IsMatch 對空值回 false）。
+      # ⚠ 新服務上線前必須先加進來，否則資料會無聲消失（例如 PROD 後端直打內網 NLB 時的 service.name）。
+      # 開發版 -preview／-pixi／game-TEST-*／game-ServerDebug 刻意不放行，正式 SigNoz 不收開發資料。
+      filter/allowlist:
+        error_mode: ignore
+        traces:
+          span:
+            - 'not IsMatch(resource.attributes["service.name"], "^(game-S5G-H5-[0-9]+|official-web|unknown-game)$")'
+        logs:
+          log_record:
+            - 'not IsMatch(resource.attributes["service.name"], "^(game-S5G-H5-[0-9]+|official-web|unknown-game)$")'
+        metrics:
+          metric:
+            - 'not IsMatch(resource.attributes["service.name"], "^(game-S5G-H5-[0-9]+|official-web|unknown-game)$")'
       # 丟棄時間戳超過「當下 + 1h」的資料。來源是 client 端時鐘錯誤送出的未來
       # 時間戳，會在 ClickHouse 產生 TTL 永遠清不掉的不死分區、並污染 dashboard/MV。
       # traces 的 start 和 end 都要擋：end 在未來會讓 duration 變成數十年，拉爛 p99 與 service map。
@@ -141,13 +158,13 @@ data:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, attributes/drop-client-geo, geoip, attributes/cleanup-geo, batch]
+          processors: [memory_limiter, filter/allowlist, filter/drop-future, attributes/extract-ip, attributes/drop-client-geo, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/traces]
         logs:
           receivers: [otlp]
-          processors: [memory_limiter, filter/drop-future, attributes/extract-ip, attributes/drop-client-geo, geoip, attributes/cleanup-geo, batch]
+          processors: [memory_limiter, filter/allowlist, filter/drop-future, attributes/extract-ip, attributes/drop-client-geo, geoip, attributes/cleanup-geo, batch]
           exporters: [kafka/logs]
         metrics:
           receivers: [otlp]
-          processors: [memory_limiter, filter/drop-future, batch]
+          processors: [memory_limiter, filter/allowlist, filter/drop-future, batch]
           exporters: [kafka/metrics]
