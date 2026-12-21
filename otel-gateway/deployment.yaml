@@ -22,7 +22,7 @@ spec:
       serviceAccountName: signoz-s3-reader
       initContainers:
         - name: download-geoip
-          image: amazon/aws-cli:2.27.31
+          image: amazon/aws-cli:2.44.5
           command: ['sh', '-c', 'aws s3 cp s3://john-sre-openobserve-data-186048966175/geoip/GeoLite2-City.mmdb /geoip/GeoLite2-City.mmdb']
           env:
             - name: AWS_REGION

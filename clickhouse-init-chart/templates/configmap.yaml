@@ -287,6 +287,11 @@ data:
     -- 這張表由 SigNoz migration 建立，重建叢集後 TTL 會回到 SigNoz 預設，靠本段自動補回。
     -- 鐵律：MODIFY TTL 是整組覆蓋，move 與 delete 必須同句重述；SigNoz UI retention 頁不可再動（會重蓋此 TTL）。
     -- 前提：storage policy 'tiered' 含 volume 's3'；冪等（重跑設同值無副作用）；materialize=0 不觸發全表重寫。
+    -- 表要先掛上 'tiered'：舊 cluster 是 2026-08 手動 MODIFY SETTING 的，從零建的 cluster（migrator 用預設 policy 建表）
+    -- 少這句 TTL 會 450 No such volume `s3`（2026-12-21 本機 26.8 實測）。已是 tiered 時重設同值不變；
+    -- 只能從 default 換到「包含 default volume」的 policy（tiered 有），不會搬動既有 part。
+    ALTER TABLE {{ .Values.clickhouse.database }}.signoz_index_v3 ON CLUSTER '{{ .Values.clickhouse.cluster }}'
+    MODIFY SETTING storage_policy = 'tiered';
     ALTER TABLE {{ .Values.clickhouse.database }}.signoz_index_v3 ON CLUSTER '{{ .Values.clickhouse.cluster }}'
     MODIFY TTL
         toDateTime(timestamp) + toIntervalSecond(2592000),

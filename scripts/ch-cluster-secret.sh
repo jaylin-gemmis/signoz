@@ -4,10 +4,13 @@
 #   除了 Secret，ClickHouse 會把它展開寫進 pod 內 preprocessed_configs/config.xml（PV 上）；SQL 讀不到。用 create（stdin）寫入，不用 apply——apply 會把明文存進 last-applied annotation。
 # 已存在就不動：換值要讓兩顆同時換（中間會有一顆用舊值、一顆用新值互連失敗），要換時另外規劃。
 # 必須在 CHI 引用它「之前」建好：CHI 先引用而 Secret 不存在，重啟的 pod 會卡在 CreateContainerConfigError。
-# 用法：bash scripts/ch-cluster-secret.sh
+# 用法：bash scripts/ch-cluster-secret.sh                    舊 cluster（目前 kubectl context、namespace signoz）
+#       KCTX=<context> NS=sre-clickhouse bash scripts/ch-cluster-secret.sh   新 cluster（sre-internal-eks）：Secret 要跟 CHI 同一個 namespace
 set -u
-NS=signoz
+NS=${NS:-signoz}
 S=clickhouse-cluster-secret
+# KCTX 有值就每個 kubectl 都帶 --context（不切換使用者的目前 context）
+kubectl() { command kubectl ${KCTX:+--context "$KCTX"} "$@"; }
 
 if kubectl -n $NS get secret $S >/dev/null 2>&1; then
   n=$(kubectl -n $NS get secret $S -o jsonpath='{.data.secret}' | base64 -d | wc -c | tr -d ' ')

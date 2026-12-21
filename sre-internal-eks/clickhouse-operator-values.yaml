@@ -1,0 +1,246 @@
+# Altinity ClickHouse operator 在新 cluster（sre-internal-eks）的 helm values。
+# 版本固定 0.27.4（舊 cluster 是 0.27.1）：同一個小版本的安全修補版（Go／OTel CVE、Keeper 滾動更新不破 quorum）。
+#   CRD/clickhouse.yaml 依賴的行為（users networks、cluster secret、Keeper port、namespace 範圍、Secret 讀取）已對 0.27.4 原始碼重新確認。
+#   helm install clickhouse-operator altinity/altinity-clickhouse-operator --version 0.27.4 --kube-context arn:aws:eks:ap-southeast-1:327006267595:cluster/sre-internal-eks -n sre-clickhouse -f sre-internal-eks/clickhouse-operator-values.yaml
+# 順序：StorageClass → scripts/ch-operator-secret-init.sh（Secret 要先存在，否則 operator 起不來，見 operator.env）→ helm install
+#   → scripts/ch-cluster-secret.sh → clickhouse-keeper.yaml → scripts/ch-app-users.sh BOOTSTRAP → clickhouse.yaml
+# 裝在 sre-clickhouse，同時管兩個 namespace：ClickHouse（CHI）在 sre-clickhouse、Keeper（CHK）在 sre-signoz
+#   （Keeper 要 3 台分散，只有 sre-signoz 的 3 台 m6a.large 湊得到；SRE 已開 CH→Keeper 9181）。
+
+fullnameOverride: clickhouse-operator
+
+# SRE 的 RoleBinding signoz-s3-built-in-controllers 授權的就是 system:serviceaccount:sre-clickhouse:clickhouse-operator
+# （讓 operator 建的 StatefulSet 能用 signoz-s3-reader）。名稱改了就要請 SRE 一起改。
+serviceAccount:
+  create: true
+  name: clickhouse-operator
+
+# CRD 由 helm 在第一次 install 時從 chart 的 crds/ 建立。不用 chart 內建的 CRD hook：
+# 它會另起一個 bitnami/kubectl:latest 的 Job，那個 pod 帶不了 SRE 規則要的 label，又要連 API server，
+# 會被 NetworkPolicy 擋。代價：之後升 operator 版本時，CRD 要手動 kubectl apply（helm upgrade 不會更新 crds/）。
+crdHook:
+  enabled: false
+
+# operator 連 ClickHouse 用的帳密（clickhouse_operator，有全部權限）不讓 chart 建：
+# chart 會寫死預設密碼 clickhouse_operator_password，而且每次 helm upgrade 都會改回預設值。
+# 改成 helm install 之前先跑 scripts/ch-operator-secret-init.sh 建 Secret clickhouse-operator（隨機密碼）。
+# 從第一次 install 就設 false，helm 從來沒管過這個 Secret，之後 upgrade 也不會刪它（舊 cluster 中途改 false 會被 helm 刪掉，新 cluster 沒這問題）。
+secret:
+  create: false
+
+# SRE 的 ValidatingAdmissionPolicy：sre-clickhouse 的 pod 必須 nodeSelector project=sre-signoz-clickhouse、workload=clickhouse。
+nodeSelector:
+  project: sre-signoz-clickhouse
+  workload: clickhouse
+# 不寫 effect：同時容忍 node 上的 NoSchedule 與 NoExecute 兩個 taint。
+tolerations:
+  - key: dedicated
+    operator: Equal
+    value: signoz-clickhouse
+# signoz-component=clickhouse-operator：SRE 的 NetworkPolicy clickhouse-operator-to-kubernetes-api 靠這個 label 放行 API server 443。
+# workload=clickhouse：讓 operator 跟 ClickHouse 一樣能連 Keeper 9181（clickhouse-to-signoz-keeper 選 workload=clickhouse）。
+# 不帶 s3-access：operator 不用 signoz-s3-reader，帶了反而違反 SRE 的 s3 身分規則。
+podLabels:
+  project: sre-signoz-clickhouse
+  workload: clickhouse
+  signoz-component: clickhouse-operator
+
+operator:
+  # 防呆：operator 讀不到 Secret、或少了 username／password 任一個時，會「靜默」改用公開的預設密碼 clickhouse_operator_password
+  # （0.27.4 config_manager.go fetchSecret 失敗只記 log；type_configuration_chop.go 兩個都有值才覆蓋預設）。
+  # 這兩個 env 不給 operator 用，只是讓 kubelet 在 Secret 或 key 不存在時拒絕啟動容器（CreateContainerConfigError），
+  # Secret 被刪、被改壞時 operator 起不來，而不是帶著預設密碼去改 ClickHouse 的 users。
+  # 擋不到的兩種（要改 operator 原始碼才擋得掉，接受）：key 在但值是空的；Secret 在、但 operator 啟動那一刻 API 呼叫暫時失敗。
+  #   這時會退回預設密碼，但 clickhouse_operator 帳號只允許 operator pod 自己的 IP 連（0.27.4 normalizer 寫死），外部用不到。
+  #   能把 Secret 改成空值的人本來就有 sre-clickhouse 的 Secret 寫入權。scripts/ch-operator-secret-init.sh 會檢查內容。
+  env:
+    - name: SECRET_GUARD_USERNAME
+      valueFrom:
+        secretKeyRef:
+          name: clickhouse-operator
+          key: username
+    - name: SECRET_GUARD_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: clickhouse-operator
+          key: password
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+# metrics-exporter 關掉：沒有任何地方在收它的指標（舊 cluster 也沒用）。而且它列 CHI 時不看 watch.namespaces
+# （0.27.4 pkg/metrics/clickhouse/exporter.go 用 GetInformerNamespace，兩個 namespace 時＝整個 cluster），
+# 別組若有 CHI，它會拿我們 operator 的帳密去連。要開回來：改 true 再 helm upgrade，並先確認這個問題。
+metrics:
+  enabled: false
+
+# ── RBAC：不用 chart 的 ClusterRole，改用下方 additionalResources 自己給 ──
+# chart 預設的 ClusterRole 讓 operator 能讀、改「整個 cluster」所有 namespace 的 Secret、ConfigMap、Pod、StatefulSet、CHI。
+# 這是多團隊共用的 cluster，等於我們的 operator（被入侵或被誤用時）讀得到別組的密碼、刪得掉別組的 pod。
+# 收窄成兩層（都對照 0.27.4 原始碼的實際呼叫，升 operator 版本時要重新對照）：
+#   - 全 cluster：只有 informer 需要的唯讀（list/watch）。監看兩個以上 namespace 時，CHI 執行緒的 informer
+#     （CHI、CHK、services、endpoints、endpointslices、configmaps、statefulsets、pods）一律開在 NamespaceAll
+#     （GetInformerNamespace），不給全 cluster 的 list/watch 就起不來；這部分收不掉。
+#   - sre-clickhouse、sre-signoz：所有寫入、Secret、PVC、PDB、event、CR 的 status／finalizer。
+#     Secret／PVC／PDB 只用 namespace 內的 Get/List/Create（沒有全 cluster informer）；CR 與 event 只寫在 CR 所在的 namespace；
+#     Keeper controller 的 cache 只開在這兩個 namespace（GetCacheNamespaces，見下方 watch 的說明）。
+#   - PersistentVolume：chart 有給全 cluster 的 patch/update，0.27.4 沒有任何呼叫（discoveryPVs 註解掉、adjustPersistentVolume 沒被呼叫），只留唯讀。
+rbac:
+  create: false
+
+configs:
+  files:
+    config.yaml:
+      watch:
+        namespaces:
+          # 要寫「純名稱」，不要寫 ^sre-signoz$：全部是合法 namespace 名稱時，Keeper controller 的 cache 只看這兩個 namespace；
+          # 只要有一個是 regexp，cache 就改看整個 cluster，需要全 cluster 讀 Secret 的權限（上面刻意不給），Keeper 會壞。
+          # 比對是 regexp 子字串：名稱「包含」sre-signoz 的 namespace 也會中，所以下面用 exclude 排除。
+          include:
+            - sre-clickhouse
+            - sre-signoz
+          # 把「包含」上面名稱的其他 namespace（例如 sre-signoz-dev、x-sre-clickhouse）排除掉，只管完全同名的兩個。
+          # exclude 不影響 Keeper cache 的範圍（GetCacheNamespaces 只看 include）。
+          exclude:
+            - "sre-(clickhouse|signoz).+"
+            - ".+sre-(clickhouse|signoz)"
+
+additionalResources:
+  - |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: signoz-clickhouse-operator-cluster
+    rules:
+      - apiGroups: [""]
+        resources: [configmaps, services, pods, endpoints, persistentvolumes]
+        verbs: [get, list, watch]
+      - apiGroups: [apps]
+        resources: [statefulsets]
+        verbs: [get, list, watch]
+      - apiGroups: [discovery.k8s.io]
+        resources: [endpointslices]
+        verbs: [get, list, watch]
+      - apiGroups: [apiextensions.k8s.io]
+        resources: [customresourcedefinitions]
+        verbs: [get, list]
+      - apiGroups: [clickhouse.altinity.com]
+        resources: [clickhouseinstallations, clickhouseinstallationtemplates, clickhouseoperatorconfigurations]
+        verbs: [get, list, watch]
+      - apiGroups: [clickhouse-keeper.altinity.com]
+        resources: [clickhousekeeperinstallations]
+        verbs: [get, list, watch]
+  - |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: signoz-clickhouse-operator-cluster
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: signoz-clickhouse-operator-cluster
+    subjects:
+      - kind: ServiceAccount
+        name: clickhouse-operator
+        namespace: sre-clickhouse
+  # namespace 內的寫入權限：用 ClusterRole 定義一次，再用 RoleBinding 只綁到兩個 namespace（RoleBinding 綁 ClusterRole 只在該 namespace 生效）。
+  - |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: signoz-clickhouse-operator-namespaced
+    rules:
+      - apiGroups: [""]
+        resources: [configmaps, services, persistentvolumeclaims, secrets]
+        verbs: [get, list, watch, patch, update, create, delete]
+      - apiGroups: [""]
+        resources: [pods]
+        verbs: [get, list, watch, patch, update, delete]
+      - apiGroups: [apps]
+        resources: [statefulsets]
+        verbs: [get, list, watch, patch, update, create, delete]
+      - apiGroups: [policy]
+        resources: [poddisruptionbudgets]
+        verbs: [get, list, watch, patch, update, create, delete]
+      - apiGroups: [""]
+        resources: [events]
+        verbs: [create]
+      - apiGroups: [clickhouse.altinity.com]
+        resources: [clickhouseinstallations]
+        verbs: [patch, update, delete]
+      - apiGroups: [clickhouse.altinity.com]
+        resources: [clickhouseinstallations/finalizers, clickhouseinstallationtemplates/finalizers, clickhouseoperatorconfigurations/finalizers]
+        verbs: [update]
+      - apiGroups: [clickhouse.altinity.com]
+        resources: [clickhouseinstallations/status, clickhouseinstallationtemplates/status, clickhouseoperatorconfigurations/status]
+        verbs: [get, update, patch, create, delete]
+      - apiGroups: [clickhouse-keeper.altinity.com]
+        resources: [clickhousekeeperinstallations]
+        verbs: [patch, update, delete]
+      - apiGroups: [clickhouse-keeper.altinity.com]
+        resources: [clickhousekeeperinstallations/finalizers]
+        verbs: [update]
+      - apiGroups: [clickhouse-keeper.altinity.com]
+        resources: [clickhousekeeperinstallations/status]
+        verbs: [get, update, patch, create, delete]
+  - |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata:
+      name: signoz-clickhouse-operator
+      namespace: sre-clickhouse
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: signoz-clickhouse-operator-namespaced
+    subjects:
+      - kind: ServiceAccount
+        name: clickhouse-operator
+        namespace: sre-clickhouse
+  # operator 只替「自己」的 Deployment／ReplicaSet 貼 label（0.27.4 pkg/controller/chi/labeler/labeler.go：以 operator pod 的
+  # namespace 讀取、Update；kube/replicaset.go、deployment.go 只有 Get／Update）。chart 給的是全 namespace 的 get/patch/update/delete，
+  # 這裡縮成只在 sre-clickhouse、只有 get/update（ReplicaSet 名稱帶 hash，無法用 resourceNames 限定）。
+  - |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata:
+      name: signoz-clickhouse-operator-self
+      namespace: sre-clickhouse
+    rules:
+      - apiGroups: [apps]
+        resources: [replicasets]
+        verbs: [get, update]
+      - apiGroups: [apps]
+        resources: [deployments]
+        resourceNames: [clickhouse-operator]
+        verbs: [get, update]
+  - |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata:
+      name: signoz-clickhouse-operator-self
+      namespace: sre-clickhouse
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: Role
+      name: signoz-clickhouse-operator-self
+    subjects:
+      - kind: ServiceAccount
+        name: clickhouse-operator
+        namespace: sre-clickhouse
+  - |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata:
+      name: signoz-clickhouse-operator
+      namespace: sre-signoz
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: signoz-clickhouse-operator-namespaced
+    subjects:
+      - kind: ServiceAccount
+        name: clickhouse-operator
+        namespace: sre-clickhouse

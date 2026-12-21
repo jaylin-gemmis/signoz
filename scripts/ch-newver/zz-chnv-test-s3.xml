@@ -1,0 +1,14 @@
+<!-- 本機測試專用（run.sh regen 放進每顆的 config.d）：冷層 disk s3_cold 改指本機 SeaweedFS。
+     線上是 IRSA（use_environment_credentials），本機沒有 AWS 憑證，只覆蓋 endpoint 與認證，其餘照 CHI。 -->
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <s3_cold>
+                <endpoint>http://10.12.250.30:8333/signozdata-clickhouse/data/</endpoint>
+                <use_environment_credentials>false</use_environment_credentials>
+                <access_key_id>chnv</access_key_id>
+                <secret_access_key>chnv-test-only</secret_access_key>
+            </s3_cold>
+        </disks>
+    </storage_configuration>
+</clickhouse>

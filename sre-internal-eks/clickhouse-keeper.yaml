@@ -1,0 +1,79 @@
+# ClickHouse Keeper（取代舊 cluster 的 pravega ZooKeeper）：給 ClickHouse 做 replica 協調與 ON CLUSTER DDL 佇列。
+# 由 Altinity operator（sre-internal-eks/clickhouse-operator-values.yaml）管理，放在 sre-signoz：
+#   3 個 Keeper 要分散在 3 台 node 才有容錯（壞 1 台仍有多數），ClickHouse 那邊只有 2 台，只能放 sre-signoz 的 3 台 m6a.large。
+# operator 會建立：
+#   StatefulSet／Pod  chk-signoz-keeper-0-{0,1,2}(-0)
+#   每台的 headless Service chk-signoz-keeper-0-{0,1,2}          ← Keeper 之間 Raft 用（未 Ready 也解析得到）
+#   每台的 client Service   chk-signoz-keeper-0-{0,1,2}-client   ← ClickHouse 連這三個（CRD 的 zookeeper.nodes；0.27.4 起才有，只解析 Ready 的節點）
+#   整體的 headless Service keeper-signoz（宣告 port 2181，但 headless 不轉 port，連它要直接打 9181，所以不用它）
+#   PodDisruptionBudget（一次最多停 1 個）
+apiVersion: clickhouse-keeper.altinity.com/v1
+kind: ClickHouseKeeperInstallation
+metadata:
+  name: signoz
+  namespace: sre-signoz
+spec:
+  configuration:
+    clusters:
+      - name: keeper
+        layout:
+          replicasCount: 3
+    settings:
+      # client port 改成 9181（Altinity 預設 2181）：SRE 開的 NetworkPolicy（clickhouse-to-signoz-keeper／keeper-from-clickhouse）放行的是 9181。
+      # operator 會從這個設定推出 container port「zk」與每台 Service 的 port（0.27.1／0.27.4 原始碼 hostEnsurePortValuesFromSettings）。
+      # raft（Keeper 之間）維持預設 9444，同 namespace 互連原本就允許。
+      keeper_server/tcp_port: "9181"
+  defaults:
+    templates:
+      podTemplate: keeper-pod
+      dataVolumeClaimTemplate: keeper-data
+  templates:
+    podTemplates:
+      - name: keeper-pod
+        metadata:
+          labels:
+            # SRE 規則：sre-signoz 的 pod 要 project／workload=signoz；signoz-component=clickhouse-keeper 是 Keeper 的 NetworkPolicy 鑰匙
+            project: sre-signoz-clickhouse
+            workload: signoz
+            signoz-component: clickhouse-keeper
+        spec:
+          nodeSelector:
+            project: sre-signoz-clickhouse
+            workload: signoz
+          tolerations:
+            - key: dedicated
+              operator: Equal
+              value: signoz
+          # 一台 node 只放一個 Keeper（3 台 m6a.large 各在 1a／1b／1c）。任兩個擠同一台，那台一掛就失去多數、ClickHouse 停寫。
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      signoz-component: clickhouse-keeper
+                  topologyKey: kubernetes.io/hostname
+          # Keeper 以 uid 101 執行，volume 要能寫（Altinity 官方範例 02-extended-3-nodes.yaml 的設定）
+          securityContext:
+            fsGroup: 101
+          containers:
+            - name: clickhouse-keeper
+              # 與 ClickHouse server 同版本
+              image: clickhouse/clickhouse-keeper:26.8.71.3
+              # 量級比照舊 ZooKeeper（500m/512Mi → 1/1Gi）；Keeper 是 C++，實際用量通常更小。
+              # m6a.large allocatable 1930m／~6.9Gi，同台還有 SigNoz、collector、gateway。
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
+    volumeClaimTemplates:
+      - name: keeper-data
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 10Gi
+          storageClassName: signoz-gp3

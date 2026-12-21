@@ -1,0 +1,21 @@
+# 新 cluster（327 帳號 sre-internal-eks）專用的 StorageClass：ClickHouse 300Gi、Keeper 10Gi 都用這個。
+# 不沿用 cluster 上既有的 ebs-sc-retain（來源與用途不明，可能是別組在管），自己建一個，名稱帶 signoz 避免撞名。
+# 設定照舊 cluster 的 CRD/storageclass.yaml，另外加 encrypted（比照 cluster 上 openobserve-gp3 的做法）。
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: signoz-gp3
+  labels:
+    project: sre-signoz-clickhouse
+# 允許線上擴容：改 PVC 的 storage 大小即可長大，不用重建 pod/資料（EBS 只能變大不能變小，
+# 且同一顆 volume 改完大小需等約 6 小時才能再改）。
+allowVolumeExpansion: true
+provisioner: ebs.csi.aws.com
+# PVC 被刪除時保留底層 EBS，避免誤刪造成資料消失（要真的回收空間時，到 EC2 手動刪 volume）。
+reclaimPolicy: Retain
+# 等 pod 排定後才建 volume，確保 EBS 與 pod 落在同一個 AZ（EBS 是 AZ-bound）。
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: gp3
+  fsType: ext4
+  encrypted: "true"

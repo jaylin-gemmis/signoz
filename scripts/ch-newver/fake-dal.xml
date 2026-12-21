@@ -1,0 +1,20 @@
+<!-- 本機測試專用：假的 DAL（run.sh up 以 clickhouse-server 映像檔起 chnv-dal，網路別名 dal-gs.guardian.com）。
+     只回 operators 字典要的 JSONEachRow，讓 dashboard 面板的 dictGet 有資料；同時驗證 CHI 允許名單裡的 dal-gs.guardian.com:8080。 -->
+<clickhouse>
+    <http_port>8080</http_port>
+    <http_handlers>
+        <rule>
+            <url>/api/v1/operators</url>
+            <methods>GET,POST</methods>
+            <handler>
+                <type>static</type>
+                <status>200</status>
+                <content_type>application/json</content_type>
+                <response_content>{"operator_id":"op-0","operator_name":"Operator Zero"}
+{"operator_id":"op-1","operator_name":"Operator One"}
+{"operator_id":"op-2","operator_name":"Operator Two"}
+</response_content>
+            </handler>
+        </rule>
+    </http_handlers>
+</clickhouse>

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# 本機測試用的 kubectl 替身（scripts/ch-newver/run.sh 放在 PATH 最前面）：把驗證腳本會用到的 kubectl 指令轉成 docker／檔案操作，
+# 讓 ch-app-users.sh、ch-phase2-verify.sh 等腳本「原封不動」對本機 docker 的 ClickHouse 跑。只支援下面列出的形式，其他一律報錯（exit 2），
+# 不會默默成功。
+#   get ns A B …                       A、B 都在 $CHNV_NAMESPACES 裡才成功
+#   get chi signoz [-o json]           讀 $CHNV_DIR/state/chi.json；不存在時回 NotFound（跟真的 API 一樣）
+#   patch chi signoz --type=merge --patch-file F   JSON merge patch 後呼叫 run.sh regen（重產設定、ClickHouse 熱載入，等同 operator 改 configmap）
+#   get secret S [-o jsonpath={.data.password}|{.metadata.annotations}]、create -f -、patch secret --type=merge、annotate secret
+#                                     Secret 只依名稱存在 $CHNV_DIR/secrets/（不分 namespace：舊腳本寫死 NS=signoz、新的是 sre-signoz）
+#   exec [-i] POD -c C -- cmd …        docker exec（POD 必須是本機測試的容器，C 必須對得上）
+#   run NAME --rm -i --restart=Never --quiet --image=IMG --command -- cmd …   docker run 在測試網路上
+#   delete pod NAME --ignore-not-found
+# 有設 CHNV_EXPECT_CTX 時，每次呼叫都必須帶 --context 且值相同（驗證腳本有把 KCTX 帶到每個 kubectl）。
+set -u
+: "${CHNV_DIR:?CHNV_DIR 未設定（由 run.sh 設定）}"
+NET=${CHNV_NET:-chnv}
+die() { echo "kubectl(stub): $*" >&2; exit 2; }
+
+ctx="" ns="" args=()
+while (($#)); do
+  case $1 in
+    --context) ctx=$2; shift 2;;
+    --context=*) ctx=${1#*=}; shift;;
+    -n|--namespace) ns=$2; shift 2;;
+    --namespace=*) ns=${1#*=}; shift;;
+    --) args+=("$@"); break;;
+    *) args+=("$1"); shift;;
+  esac
+done
+set -- "${args[@]+"${args[@]}"}"
+if [[ -n ${CHNV_EXPECT_CTX:-} && $ctx != "$CHNV_EXPECT_CTX" ]]; then
+  echo "CTX-MISSING $*" >> "$CHNV_DIR/ctx-violations.log"; die "沒帶 --context（或值不對）：$*"
+fi
+echo "${ctx:-<none>} ${ns:-<none>} $*" >> "$CHNV_DIR/kubectl-calls.log"
+
+S=$CHNV_DIR/secrets; mkdir -p "$S"
+container_ok() {  # container_ok POD CONTAINER
+  case "$1:$2" in
+    chi-signoz-cluster-*:clickhouse|signoz-0:signoz) ;;
+    *) die "不支援的 pod/container：$1 -c $2";;
+  esac
+  docker inspect -f '{{index .Config.Labels "ch-newver"}}' "$1" 2>/dev/null | grep -qx 1 || die "pod $1 不是本機測試容器"
+}
+
+verb=${1:-}; shift || true
+case $verb in
+  get)
+    kind=${1:-}; shift || true
+    case $kind in
+      ns|namespace|namespaces)
+        for n in "$@"; do [[ " ${CHNV_NAMESPACES:-} " == *" $n "* ]] || { echo "Error from server (NotFound): namespaces \"$n\" not found" >&2; exit 1; }; done
+        printf 'NAME\n'; printf '%s\n' "$@";;
+      chi)
+        [[ ${1:-} == signoz ]] || die "只支援 chi signoz"
+        f=$CHNV_DIR/state/chi.json
+        [[ -f $f ]] || { echo 'Error from server (NotFound): clickhouseinstallations.clickhouse.altinity.com "signoz" not found' >&2; exit 1; }
+        case "${2:-}${3:-}" in
+          "") echo "NAME     CLUSTERS   HOSTS   STATUS"; echo "signoz   1          2       Completed";;
+          "-ojson"|"-o json") cat "$f";;
+          *) [[ $2 == -o && $3 == json ]] && cat "$f" || die "get chi 不支援的參數：$*";;
+        esac;;
+      secret)
+        name=${1:?}; f=$S/$name.json
+        [[ -f $f ]] || { echo "Error from server (NotFound): secrets \"$name\" not found" >&2; exit 1; }
+        out=${3:-}; [[ ${2:-} == -o || -z ${2:-} ]] || die "get secret 不支援：$*"
+        case $out in
+          "") echo "NAME TYPE DATA"; echo "$name Opaque 2";;
+          "jsonpath={.data.password}") ruby -rjson -e 'print JSON.parse(File.read(ARGV[0]))["data"]["password"].to_s' "$f";;
+          "jsonpath={.metadata.annotations}") ruby -rjson -e 'a = JSON.parse(File.read(ARGV[0])).dig("metadata","annotations"); print JSON.generate(a) if a' "$f";;
+          *) die "get secret 不支援的 -o：$out";;
+        esac;;
+      *) die "不支援 get $kind";;
+    esac;;
+  create)
+    [[ ${1:-} == -f && ${2:-} == - ]] || die "只支援 create -f -"
+    ruby -rjson -ryaml -rbase64 -e '
+      d = YAML.safe_load(STDIN.read); abort "kubectl(stub): 只支援建立 Secret" unless d["kind"] == "Secret"
+      n = d.dig("metadata","name"); f = File.join(ARGV[0], "#{n}.json")
+      if File.exist?(f) then STDERR.puts %(Error from server (AlreadyExists): secrets "#{n}" already exists); exit 1 end
+      data = (d["data"] || {}).dup; (d["stringData"] || {}).each { |k, v| data[k] = Base64.strict_encode64(v) }
+      File.write(f, JSON.generate({ "metadata" => d["metadata"], "data" => data }))
+      puts "secret/#{n} created"' "$S";;
+  patch)
+    kind=${1:-}; name=${2:-}; shift 2 || true
+    [[ ${1:-} == --type=merge && ${2:-} == --patch-file && -n ${3:-} ]] || die "只支援 patch <kind> <name> --type=merge --patch-file F"
+    pf=$3
+    case $kind in
+      chi)
+        [[ $name == signoz && -f $CHNV_DIR/state/chi.json ]] || { echo 'Error from server (NotFound): clickhouseinstallations.clickhouse.altinity.com "signoz" not found' >&2; exit 1; }
+        ruby -rjson -e '
+          def merge(t, p); return p unless p.is_a?(Hash); p.each_with_object(t.is_a?(Hash) ? t.dup : {}) { |(k, v), h| v.nil? ? h.delete(k) : h[k] = merge(h[k], v) }; end
+          f = ARGV[0]; File.write(f, JSON.pretty_generate(merge(JSON.parse(File.read(f)), JSON.parse(File.read(ARGV[1])))))' \
+          "$CHNV_DIR/state/chi.json" "$pf" || exit 1
+        "$CHNV_RUN" regen >&2 || { echo "kubectl(stub): regen 失敗" >&2; exit 1; }
+        echo "clickhouseinstallation.clickhouse.altinity.com/signoz patched";;
+      secret)
+        f=$S/$name.json; [[ -f $f ]] || { echo "Error from server (NotFound): secrets \"$name\" not found" >&2; exit 1; }
+        ruby -rjson -rbase64 -e 'f = ARGV[0]; d = JSON.parse(File.read(f)); p = JSON.parse(File.read(ARGV[1]))
+          (p["stringData"] || {}).each { |k, v| d["data"][k] = Base64.strict_encode64(v) }; (p["data"] || {}).each { |k, v| d["data"][k] = v }
+          File.write(f, JSON.generate(d))' "$f" "$pf" && echo "secret/$name patched";;
+      *) die "不支援 patch $kind";;
+    esac;;
+  annotate)
+    [[ ${1:-} == secret ]] || die "只支援 annotate secret"
+    f=$S/${2:?}.json; [[ -f $f ]] || { echo "Error from server (NotFound): secrets \"$2\" not found" >&2; exit 1; }
+    key=${3:?}; [[ $key == *- ]] || die "只支援移除 annotation"
+    ruby -rjson -e 'f = ARGV[0]; d = JSON.parse(File.read(f)); (d["metadata"]["annotations"] || {}).delete(ARGV[1]); File.write(f, JSON.generate(d))' "$f" "${key%-}"
+    echo "secret/$2 annotated";;
+  exec)
+    i=(); [[ ${1:-} == -i ]] && { i=(-i); shift; }
+    pod=${1:?}; [[ ${2:-} == -c ]] || die "exec 要帶 -c"; c=$3; shift 3
+    [[ ${1:-} == -- ]] && shift
+    container_ok "$pod" "$c"
+    exec docker exec "${i[@]+"${i[@]}"}" "$pod" "$@";;
+  run)
+    name=${1:?}; shift; img="" rm=0 it=0
+    while (($#)); do
+      case $1 in
+        --rm) rm=1; shift;; -i) it=1; shift;; --restart=Never|--quiet) shift;;
+        --image=*) img=${1#*=}; shift;; --command) shift;; --) shift; break;;
+        *) die "run 不支援的參數：$1";;
+      esac
+    done
+    [[ -n $img ]] || die "run 要帶 --image"
+    o=(--name "$name" --network "$NET" --label ch-newver=1); ((rm)) && o+=(--rm); ((it)) && o+=(-i)
+    exec docker run "${o[@]}" "$img" "$@";;
+  delete)  # 只支援 delete pod NAME [--ignore-not-found]（ch-default-verify.sh 的用法）
+    [[ ${1:-} == pod && -n ${2:-} ]] || die "只支援 delete pod NAME [--ignore-not-found]"
+    pod=$2 inf=0; shift 2
+    for a in "$@"; do [[ $a == --ignore-not-found ]] && inf=1 || die "delete 不支援的參數：$a"; done
+    if ! l=$(docker inspect -f '{{index .Config.Labels "ch-newver"}}' "$pod" 2>/dev/null); then
+      ((inf)) && exit 0; echo "Error from server (NotFound): pods \"$pod\" not found" >&2; exit 1
+    fi
+    [[ $l == 1 ]] || die "pod $pod 不是測試容器，不刪"
+    exec docker rm -f -v "$pod" >/dev/null;;
+  *) die "不支援的指令：$verb $*";;
+esac

@@ -125,8 +125,8 @@ if [[ $PHASE != a ]]; then
     # endpoint 指到不存在的埠：萬一沒擋住也不會真的打到東西
     r=$(as signoz "$P" "CREATE TABLE $DB.d_${k} (x UInt8) ENGINE = MergeTree ORDER BY x SETTINGS disk = disk(type = 'web', endpoint = 'http://127.0.0.1:1/')")
     case $(code "$r") in 452) ok "web 型自訂 disk 被 constraint 擋（452）" ;; 491) ok "web 型自訂 disk 被連線白名單擋（491）" ;; *) ng "web 型自訂 disk 沒被擋：$(short "$r")" ;; esac
-    r=$(as bi_export "$P" "SELECT has(currentProfiles(), 'app')")
-    [[ $r == 1 ]] && ok "bi_export 登入、profile 含 app" || ng "bi_export：$(short "$r")"
+    r=$(as bi_export "$P" "SELECT has(enabledProfiles(), 'app')")
+    [[ $r == 1 ]] && ok "bi_export 登入、profile 含 app（直接或繼承，例如新 cluster 的 app_bi）" || ng "bi_export：$(short "$r")"
   done
 fi
 

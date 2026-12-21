@@ -1,0 +1,412 @@
+# 新 cluster（327 帳號 sre-internal-eks）的 ClickHouse。從 CRD/clickhouse.yaml（舊 cluster，仍在線上）複製，
+# 切換完成前兩份要同步：改帳號權限、profile、settings 時兩邊一起改（跟 otel-gateway/ 與 otel-gateway-chart/ 的做法一樣）。
+# 跟舊 cluster 不同的地方（其餘照抄，註解裡的實測紀錄都是舊 cluster 的）：
+#   namespace sre-clickhouse；Keeper 取代 ZooKeeper（zookeeper.nodes）；兩個新 bucket（s3_cold、remote_url_allow_hosts）；
+#   DAL 位址 dal-gs.guardian.com；帳號 networks 換成新 VPC；三個帳號的密碼重新產生（不沿用舊 cluster）；
+#   podTemplate 加 SRE 規則要的 label／nodeSelector／toleration，與兩顆分開兩台的 anti-affinity；StorageClass signoz-gp3。
+# 套用前：三個帳號的 password_sha256_hex 必須已由 scripts/ch-app-users.sh 填好（BOOTSTRAP 模式），
+#   還是佔位字串（腳本名稱前後各兩個底線）就套用，整份 users 設定會載入失敗。
+apiVersion: clickhouse.altinity.com/v1
+kind: ClickHouseInstallation
+metadata:
+  name: signoz
+  namespace: sre-clickhouse
+spec:
+  configuration:
+    clusters:
+      - name: cluster
+        # replica 互轉（Distributed、cluster()/clusterAllReplicas()）改用 cluster secret 認證，遠端以「發起查詢的使用者」
+        # 身分與權限執行，不再以免密碼的 default 連線（2026-11 第二階段）。ON CLUSTER DDL 走 ZooKeeper 佇列，與它無關。
+        # operator 自動產生的 all-replicated／all-sharded／all-clusters 也帶同一個 secret（0.27.1／0.27.4 原始碼 generator.go）。
+        # 值只放在 k8s Secret clickhouse-cluster-secret（scripts/ch-cluster-secret.sh 產生，不進 git）；
+        # operator 以環境變數 CLICKHOUSE_INTERNODE_CLUSTER_SECRET 注入 → 新增或更換都會滾動重啟。
+        # 不要改成 secret.value（明文會進 CHI spec 與 operator 產生的 configmap）。
+        secret:
+          valueFrom:
+            secretKeyRef:
+              name: clickhouse-cluster-secret
+              key: secret
+        layout:
+          shardsCount: 1
+          replicasCount: 2
+    profiles:
+      default/enable_json_type: 1
+      # Dashboard 的 ClickHouse query 會把 $Operator_id 等多選變數展開成完整清單內嵌進 SQL，
+      # 一份清單約 79 KB（4142 個營運商），單一 query 會引用它 3~6 次。預設上限
+      # （query 262144 bytes / AST 5 萬節點）在現況已用掉九成，營運商再多幾百個就會
+      # 讓所有圖表報 code 62 Max query size exceeded。這三個都只是「接受門檻」，
+      # 不影響查詢計畫與執行行為，調大後預留約 30 倍成長空間。
+      default/max_query_size: "16777216"
+      default/max_ast_elements: "1000000"
+      default/max_expanded_ast_elements: "2000000"
+      # 26.2 起 async_insert 預設改成 1（25.12 是 0）：collector（signoz）的寫入會改走伺服器端 async 佇列＋Keeper 去重
+      # （2026-12-21 本機 26.8 實測 system.asynchronous_insert_log 有 collector 的寫入）。搬家先維持舊 cluster 的寫入方式，
+      # 少一個變數；之後量測過 part 數、Keeper 負載、MV 結果再決定要不要拿掉。放在 default：所有帳號（含維運 exec、init job）
+      # 都繼承；只是預設值，不鎖。舊 cluster（25.12）預設就是 0，不用抄過去。
+      default/async_insert: 0
+      # 2026-11-11～12 升級 25.5 → 25.12 期間曾設 default/compatibility: "25.5"（pin），讓 25.12 寫的 part 維持 25.5 讀得懂的格式、
+      # 可以退回 25.5（本機照線上路徑實測可行）。2026-11-12 觀察一天（凌晨 BI 排程、健康檢查都正常）後拿掉，
+      # 接著升 SigNoz 0.143（migrator 會在表上設 object_serialization_version='v3'，有沒有 pin 都會讓那些表無法降版）。
+      # 拿掉之後 ClickHouse 不能再降回 25.5。下次升 ClickHouse 大版本時，可以照同樣方式先 pin 再換 image（見 scripts/ch-compat/）。
+      # ⚠️ compatibility 只在 ClickHouse 啟動時套用：熱載入拿掉 pin 後，getSetting('compatibility')、part 格式、查詢預設值都還是舊的，
+      #   要重啟才生效（2026-11-12 線上與本機 25.12 都實測確認）。拿掉 pin 之後要一顆一顆重啟。
+      # 服務帳號（signoz、bi_export）用的 profile：繼承 default，另外禁止建表時自訂 disk。
+      # SETTINGS disk = disk(type='web'|'s3', endpoint='http://localhost:8123/?user=default&…') 會讓 ClickHouse 自己去打
+      # 任意 URL（不受 remote_url_allow_hosts 限制），能借本機 default 的權限；有 CREATE TABLE 的帳號都做得到（本機 25.12 實測）。
+      # 鎖住後一般建表、ALTER MODIFY SETTING 其他設定不受影響（2026-11-11 實測：web 型自訂 disk 回 452 SETTING_CONSTRAINT_VIOLATION）。
+      # ⚠️ 只擋得住 web 型：s3 型 disk 在建立時就先連線測試，早於 constraint 檢查，而且 s3 型不受 remote_url_allow_hosts 限制
+      #   （本機 25.12 實測：CREATE／ON CLUSTER／ATTACH 都在報錯前送出了 HTTP 請求）。所以「有 CREATE TABLE 的帳號＝能讓 ClickHouse
+      #   對任意主機發 HTTP 請求」，擋法是不讓面對使用者的帳號有 CREATE TABLE（見下方帳號說明）＋ ClickHouse pod 的 egress 限制。
+      # storage_policy 只能選設定檔裡已定義的，不需要鎖（鎖了反而可能擋到 SigNoz migration）。
+      app/profile: default
+      app/constraints/merge_tree_disk/readonly: 1
+      # 26.7 起 s3()／url 型 S3 讀寫預設不能用伺服器憑證（IRSA），497「not allowed to use the server's own credentials」，
+      # BI 匯出會整個失敗（本機 26.8 實測）。只開給 bi_export（profile app_bi），其他帳號鎖在 0：
+      # signoz／signoz_query 本來就沒有 S3 權限（497），這是第二道。舊 cluster（25.12）不認得這個設定，不能抄過去。
+      app/s3_allow_server_credentials_in_user_queries: 0
+      app/constraints/s3_allow_server_credentials_in_user_queries/readonly: 1
+      app_bi/profile: app
+      app_bi/s3_allow_server_credentials_in_user_queries: 1
+      # 面對使用者的帳號（signoz_query：SigNoz query-service）：readonly=2＝只能讀、可以帶查詢設定（SigNoz 會帶 max_execution_time 等），
+      # 任何寫入與 DDL（CREATE／ALTER／DROP／TRUNCATE／EXCHANGE／INSERT）在 ClickHouse 這層就被拒，跟授權清單是兩道獨立的防線。
+      # 帳號自己改不掉 readonly。
+      app_ro/profile: app
+      app_ro/readonly: 2
+      # readonly=2 仍可在查詢裡改設定（SigNoz 需要），所以把「可被濫用」的鎖住或設上限（2026-11-11 第三輪 review）：
+      #   查詢紀錄關不掉：log_queries 等唯讀（否則可 SETTINGS log_queries=0 讓自己的查詢不進 query_log，這次調查全靠它）
+      #   資源有上限：max_memory_usage 預設 4 GiB、≤ 10 GB、≥ 1（0＝不限）；帳號合計 ≤ 8 GiB；max_execution_time 1–300 秒；max_threads ≤ 8
+      #   依據 2026-11-01～06 query_log：SigNoz 只送 log_queries=1、max_threads=3、max_execution_time 47–64、log_comment；
+      #   單查詢記憶體最大 345 MiB、最久 18.6 秒。0.149 另會送 max_result_rows／max_bytes_to_read（沒鎖）。
+      # 上限放到 10 GB（2026-11-12）：SigNoz 0.149 的 trace 查詢（Traces 視圖、trace operator）寫死 SETTINGS max_memory_usage=10000000000，
+      #   上限 4 GiB 時一律 452、Traces 視圖整個壞掉（本機 0.149 實測）。預設仍 4 GiB；每顆 replica 上 signoz_query 所有查詢
+      #   （UI＋告警評估，同一個帳號）合計另用 max_memory_usage_for_user 壓在 8 GiB，單一查詢實際也就到不了 10 GB。
+      #   代價：單一查詢能吃到 8 GiB（原本 4），日峰值 ~7.5 GiB 時餘裕只剩 ~4 GiB，撞上 04:00 BI 匯出可能互相排擠。
+      # ⚠️ profile／constraint 只在連線登入時套用，SigNoz 連線池裡的舊連線還是舊限制（本機實測）：
+      #   先套 CHI、確認兩顆都載入（scripts/signoz-sec-check.sh 第 2 段）再重啟 SigNoz（helm upgrade 或 delete pod signoz-0）。
+      #   2026-11-12 套用時 0-1-0 自動載入、0-0-0 檔案已更新卻沒載入，手動 SYSTEM RELOAD CONFIG（不重啟）後才生效。
+      app_ro/max_memory_usage: 4294967296
+      app_ro/constraints/max_memory_usage/min: 1
+      app_ro/constraints/max_memory_usage/max: 10000000000
+      # 預設要設成 8 GiB（不能留 0）：理由同下方 max_execution_time，0＝不限且可被 SETTINGS 原值放行
+      app_ro/max_memory_usage_for_user: 8589934592
+      app_ro/constraints/max_memory_usage_for_user/min: 1
+      app_ro/constraints/max_memory_usage_for_user/max: 8589934592
+      # 記憶體上限的後門：max_untracked_memory 調大（配 memory_profiler_step=0）後，執行緒用的記憶體不回報給 tracker，
+      #   上面三層上限全部失效，最壞是 pod 撞 13Gi 被 OOMKill（本機 25.12 實測：100 MB 上限下照樣吃掉 400 MB）。上限鎖在預設 4 MiB；
+      #   profiler 類設定一併鎖住（可設極小週期灌爆 trace_log、吃 CPU）。SigNoz 不送這些設定。
+      app_ro/constraints/max_untracked_memory/max: 4194304
+      app_ro/constraints/memory_profiler_step/readonly: 1
+      app_ro/constraints/memory_profiler_sample_probability/readonly: 1
+      app_ro/constraints/query_profiler_real_time_period_ns/readonly: 1
+      app_ro/constraints/query_profiler_cpu_time_period_ns/readonly: 1
+      # 預設也要設：constraint 不擋「設成跟目前值一樣」，預設 0 時 SETTINGS max_execution_time=0（不限時）會被放行（本機實測）
+      app_ro/max_execution_time: 300
+      app_ro/constraints/max_execution_time/min: 1
+      app_ro/constraints/max_execution_time/max: 300
+      app_ro/constraints/max_threads/max: 8
+      app_ro/constraints/log_queries/readonly: 1
+      app_ro/constraints/log_queries_probability/readonly: 1
+      app_ro/constraints/log_queries_min_type/readonly: 1
+      app_ro/constraints/log_queries_min_query_duration_ms/readonly: 1
+    settings:
+        # 不寫死絕對值：上限 = ratio × 偵測到的記憶體（container memory limit 與實體 RAM 取小）。
+        # limit 13Gi → 0.9 × 13 GiB ≈ 11.7 GiB；之後換機型或調 limit 會自動跟著變。
+        # 先前寫死 15 GiB 從未生效（實際被 0.9 × 實體 15.25 GiB = 13.73 GiB 蓋掉），反而讓人誤判餘裕。
+        # 2026-10-12 帳本修正後每日峰值 7.2–7.6 GiB（04:00 匯出 + merge + dashboard），留 ~4 GiB。
+        max_server_memory_usage_to_ram_ratio: "0.9"
+        # 25.5 在容器裡預設用 cgroup memory.current 校正記憶體追蹤，這個數字含檔案 page cache 且不扣 inactive_file。
+        # 2026-09-12 實測：RSS 1.8 GiB、追蹤值 12.9 GiB（其中 8.6 GiB 是快取），距上限 13.73 只剩 <1 GiB，
+        # 任何要 1 GiB 以上的 query 都會被 OvercommitTracker 砍（BI 匯出 04:00 連兩天失敗、dashboard 偶發 code 241）。
+        # 改用程序 RSS 校正。server 層設定，改動需重啟。
+        memory_worker_use_cgroup: "0"
+        # 上面只決定「拿什麼來源校正」，真正把帳本拉回來源值的開關是這個，25.5 預設 0（只讀不修）。
+        # 2026-10-05 實測：沒開時帳本每天漏 +0.23 GiB（9/13 1.5 → 10/05 6.6 GiB，jemalloc.resident 才 2.4 GiB），
+        # 照趨勢 10/08 前後 04:00 的 BI 匯出（+2 GiB）就會撞 13.73 GiB 上限被砍。server 層設定，改動需重啟。
+        memory_worker_correct_memory_tracker: "1"
+        # 26.6 起預設 1：上限改成「(RSS ＋ 可用記憶體) × 0.9」動態計算。memory_worker_use_cgroup=0 時「可用」讀的是整台 node 的
+        # /proc/meminfo，同台其他 pod 吃記憶體時 ClickHouse 上限會跟著縮（只會比 0.9 × 13Gi 小）。維持舊行為（固定上限），
+        # 之後要改用動態上限再一起重新評估 use_cgroup。server 層設定，改動需重啟。
+        memory_worker_dynamic_hard_limit: "0"
+        # ---- 系統 log 保留期限（2026-12-21）：舊 cluster text_log 沒有 TTL，09-12 起累積到 52 GiB（每天 ~0.5 GiB），
+        #   加上其他系統表 ~85 GiB，把 default disk 塞到 move_factor 門檻，index_v3 每 2～3 天被強制提早搬去 S3（實測）。
+        #   原則：資安／事故鑑識用的留久（query_log、session_log 90 天，text_log 30 天），效能除錯用的 14 天。
+        #   operator 自帶的 query_log／part_log／trace_log 是用 <engine> 字串寫 TTL 30 天（config.d/01-clickhouse-0[345]-*.xml），
+        #   有 <engine> 時不能再加 <ttl>，所以這兩張改寫 engine 字串；part_log 沿用 operator 的 30 天。
+        #   其餘沒有 engine 的用 <ttl>。新 cluster 從零開始，不會有舊表改名的問題；改天數＝改 config，系統表會在重啟時重建
+        #   （舊表改名成 *_0 保留，要手動 DROP）。
+        query_log/engine: "Engine = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 90 DAY"
+        trace_log/engine: "Engine = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 14 DAY"
+        # text_log：26.8 預設等級 trace（最細）。降到 debug 不能再低：scripts/signoz-sweep-clickhouse.sh 靠 Debug 等級的
+        #   executeQuery 訊息抓「關掉 query_log 的語句」（入侵者手法），information 就看不到了。
+        text_log/level: debug
+        text_log/ttl: event_date + INTERVAL 30 DAY DELETE
+        # 登入紀錄（成功／失敗、來源 IP、帳號）：26.8 預設關閉。比 text_log 好查的入侵訊號，量很小。
+        session_log/database: system
+        session_log/table: session_log
+        session_log/partition_by: toYYYYMM(event_date)
+        session_log/flush_interval_milliseconds: "7500"
+        session_log/ttl: event_date + INTERVAL 90 DAY DELETE
+        crash_log/ttl: event_date + INTERVAL 90 DAY DELETE
+        asynchronous_metric_log/ttl: event_date + INTERVAL 30 DAY DELETE
+        metric_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        query_views_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        query_metric_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        processors_profile_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        aggregated_zookeeper_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        zookeeper_connection_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        background_schedule_pool_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        error_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        instrumentation_trace_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        backup_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        s3queue_log/ttl: event_date + INTERVAL 14 DAY DELETE
+        # S3 冷儲存 disk + 分層 policy（hot=本地 NVMe, cold=S3）。認證走 IRSA（use_environment_credentials）。
+        storage_configuration/disks/s3_cold/type: s3
+        # 新 cluster 的冷層 bucket（SRE 建，327 帳號）；權限走 signoz-s3-reader 的 IRSA（role sre-internal-eks-signoz-s3-access）。
+        # 名稱錯或沒權限時 ClickHouse 開機的 S3 access check 會失敗、pod 起不來（不會默默寫錯地方）。
+        storage_configuration/disks/s3_cold/endpoint: https://signozdata-clickhouse.s3.ap-southeast-1.amazonaws.com/data/
+        storage_configuration/disks/s3_cold/use_environment_credentials: "true"
+        storage_configuration/policies/tiered/volumes/default/disk: default
+        storage_configuration/policies/tiered/volumes/s3/disk: s3_cold
+    files:
+      # 對外連線允許名單（2026-11-07 入侵後加）：攻擊者經 SigNoz SQL injection 用 url()/mongodb()/remote() 把 ClickHouse 當跳板，
+      # 打 backstage、MongoDB、IMDS、自己的 8123。有這份名單後，名單外的主機一律 Code 491 UNACCEPTABLE_URL。
+      # 2026-11-10 本機 25.5.6 實測擋得到：新的 url / s3 / remote / mongodb / mysql / postgresql 呼叫、新建或新載入的同名引擎表與
+      # HTTP / CLICKHOUSE 來源字典；URL 表每次讀都會比對（名單前建的也擋）。
+      # 擋不到：Kafka 引擎、讀 ClickHouse 自己的資料（要靠帳號權限收）；名單生效前就已載入的字典（定期更新沿用舊來源）、
+      # 已掛上的 MySQL/PostgreSQL/MongoDB/Redis 表（只在建立/ATTACH 時比對）→ 可疑物件一律 DROP，不要只 DETACH。
+      # 副作用：名單外的 URL/MySQL… 表 DETACH 後無法再 ATTACH（491），重啟時也掛不回去，會讓未加條件的 system.tables 查詢報 722。
+      # 不受影響：s3_cold 冷層 disk 與 IRSA 取憑證（S3 client 只在 redirect 時比對）、cluster()/clusterAllReplicas/Distributed、連 localhost 的字典。
+      # 檔名要含 no_restart：operator 預設規則 files/config.d/*no_restart* = "no"（排在 files/config.d/*.xml = "yes" 之後，後者優先），
+      # 只更新 configmap 不重啟 pod；ClickHouse 會自己熱載入（實測約 10 秒生效）。上線前後檢查：scripts/ch-allowlist-check.sh。
+      # 之後 ClickHouse 要連新的外部主機，必須先加進這裡，否則會報 491。
+      # 移除 ClickHouse 映像檔 config.xml 內建的 remote_servers「default」cluster（localhost:9000、沒有 secret）。
+      # 留著的話，有 REMOTE＋CREATE TABLE 的帳號建一張 Distributed('default', 'system', 'users') 就能以 default 身分讀任何表
+      # （2026-11-11 本機 25.12 實測讀到帳號清單）。remove="1" 熱載入即生效，已建的這類表也跟著失效（701 cluster not found）。
+      # 檔名含 no_restart：operator 規則 files/config.d/*no_restart* 不重啟。SigNoz 與我們的腳本只用 cluster 名稱「cluster」。
+      config.d/remote_servers_remove_default_no_restart.xml: |
+        <clickhouse>
+          <remote_servers>
+            <default remove="1"/>
+          </remote_servers>
+        </clickhouse>
+      config.d/remote_url_allow_hosts_no_restart.xml: |
+        <clickhouse>
+          <remote_url_allow_hosts>
+            <!-- BI 每日匯出 INSERT INTO FUNCTION s3()（bi-export-chart）、scripts/check-bi-export.sh；新 cluster 的 BI bucket -->
+            <host>signozformat-data.s3.ap-southeast-1.amazonaws.com</host>
+            <!-- 冷層 bucket（signozdata-clickhouse）刻意不列：S3 disk 不受名單影響（同 region 無 redirect），
+                 列進來反而讓有 S3 權限的帳號（bi_export）能用 s3() 直接讀寫冷層 part、繞過表權限（2026-11-11 審查） -->
+            <!-- operators 字典的 HTTP 來源（clickhouse-init-chart values dictionary.url），限定 8080 埠。
+                 dal-gs.guardian.com：SRE 建的內網 DNS（CNAME → DAL prod sleipnir-service 的內網 NLB，DAL VPC 10.120，走 peering）。
+                 網路層另有 SRE 的 NetworkPolicy clickhouse-to-10-120 只放 10.120 的 8080；這份名單擋 hostname，兩層各管一半
+                 （名單管不到 mysql()，port 限制管得到）。 -->
+            <host>dal-gs.guardian.com:8080</host>
+          </remote_url_allow_hosts>
+        </clickhouse>
+    # ClickHouse Keeper（sre-internal-eks/clickhouse-keeper.yaml，在 sre-signoz）。直接列三台各自的「-client」Service：
+    # operator 0.27.4 起每台 Keeper 有兩個 Service，-client 只解析 Ready 的節點（官方 keeperRef 也是選這層），
+    # 不帶 -client 的那個給 Keeper 之間 Raft 用、未 Ready 也會解析。
+    # 兩個都是 headless（DNS 直接回 pod IP、不轉 port），所以 port 要寫 Keeper 實際聽的 9181（chart 預設是 2181）。
+    # 9181 也是 SRE NetworkPolicy 放行的 port。
+    zookeeper:
+      nodes:
+        - host: chk-signoz-keeper-0-0-client.sre-signoz.svc.cluster.local
+          port: 9181
+        - host: chk-signoz-keeper-0-1-client.sre-signoz.svc.cluster.local
+          port: 9181
+        - host: chk-signoz-keeper-0-2-client.sre-signoz.svc.cluster.local
+          port: 9181
+    # 帳號（2026-11-11 入侵後重整）：各服務改用專屬帳號；default 只留給本機 exec 與 operator_country 字典（連 localhost）。
+    #   權限在本機 25.5.6 雙 replica 實測過（collector 經 Distributed 寫入、跨 replica 讀、migrator 對既有表 ON CLUSTER 的
+    #   CREATE/ALTER/DROP、dictGet、BI s3()；url/s3/remote/file/mongodb、Kafka/URL/S3 引擎、HTTP 字典、建帳號、SYSTEM、
+    #   BACKUP、讀 query_log／users／zookeeper 都被拒）。
+    #   密碼：scripts/ch-app-users.sh 產生 32 字元隨機密碼，明文只存在 k8s Secret clickhouse-<帳號>（不進 git），
+    #   這裡只放 SHA-256（無法反推）。換密碼：ROTATE=<帳號> 重跑腳本，再重啟用到它的服務。
+    #   不寫 password_sha256_hex 的帳號，operator 會給預設密碼 "default"——新增帳號一定要經腳本。
+    #   一條 GRANT 只能一個對象（ON a, b 會讓整份 users 設定載入失敗、重啟可能起不來），腳本套用前會逐條檢查語法。
+    # default 免密碼的風險：任何能讓 ClickHouse「自己連自己」的功能都能借 default 的完整權限（本機實測可讀 query_log）。
+    #   operator 0.27.x 一定會把 ::1、127.0.0.1 與各 CHI pod 的 IP 併進 default 的 networks（原始碼 normalizer 寫死，無選項關閉），
+    #   所以 default 收不到「只限 localhost」；改為逐條堵住自己連自己的路（第二階段，2026-11，本機 25.12 雙 replica 逐條實測）：
+    #     Distributed／cluster()／clusterAllReplicas() 經「cluster」與 operator 自動產生的 all-* → cluster secret，遠端以發起者身分執行
+    #     Distributed 經內建「default」cluster（無 secret）  → files 移除該 cluster
+    #     Distributed 經 Replicated 資料庫的 cluster（無 secret）→ signoz 的 CREATE DATABASE 只限 migrator 管理的那幾個庫（見下方 signoz 授權），建不出新庫
+    #     remote()／url()／s3()／web 型自訂 disk           → remote_url_allow_hosts（不含 localhost／CH 主機）；signoz 無 URL／S3 權限
+    #     web 型自訂 disk（SETTINGS disk=…）               → 另有 profile app 的 merge_tree_disk 唯讀 constraint（第二層）
+    #     CLICKHOUSE 來源的字典                             → 服務帳號都沒有 CREATE DICTIONARY
+    #   ⚠️ 仍開著、只靠「signoz 帳密不對使用者開放」擋的（2026-11-11 第二輪 review＋本機實測）：
+    #     s3 型自訂 disk → ClickHouse 對任意主機發 HTTP 請求（不受名單、早於 constraint）
+    #     EXCHANGE TABLES 把 operator_country 字典的來源表 session_funnel_5m 換成 view → 字典刷新時以 default 執行該 view
+    #     signoz 對 signoz_* 有 DROP／TRUNCATE／ALTER → 能刪改所有遙測資料
+    #   SigNoz 有「登入者可跑任意 SQL」的已知問題（#12417，0.149 仍未修），所以 query-service 改用只讀的 signoz_query（readonly=2、
+    #   無 DDL），signoz（有 DDL）只留給 collector 與 migrator——上面三條只剩拿到 signoz 帳密的人做得到：k8s Secret clickhouse-signoz，
+    #   以及 chart 寫死注入 query-service 容器的 CLICKHOUSE_PASSWORD（SQL injection 讀不到行程環境變數，要 RCE／讀檔／exec 才拿得到）。
+    #     ON CLUSTER 的 CREATE … AS SELECT system.*、VIEW DEFINER=default、改 default 建的 MV 查詢 → 發起端就 497（實測）
+    #   上線順序（scripts/ch-phase2-verify.sh 有完整步驟與回退順序）：
+    #     2a cluster secret＋移除 default cluster（滾動重啟）→ PHASE=a 驗證 → 2b profile app＋REMOTE＋限縮 CREATE DATABASE（熱載入）
+    #     → 驗證 → helm 啟用 migrator。不要整檔 kubectl apply：users 熱載入比 secret 的滾動重啟快，中間會有 REMOTE 已生效、
+    #     secret 未生效的空窗。回退反過來：先停 migrator → 回退 2b → 回退 2a。
+    #   cluster secret 會被 ClickHouse 展開寫進 pod 內 /var/lib/clickhouse/preprocessed_configs/config.xml（在 PV 上）；
+    #     SQL 讀不到（服務帳號無 FILE 權限），能讀 PV 或 exec 進 pod 的人本來就有全權。
+    #   clickhouse-init-chart（建 MV 與 operator_country 字典，字典以 default 連 localhost）還沒有專屬帳號，要跑時另外處理。
+    # 已知接受：建 Executable 引擎表不檢查權限（無 user_scripts 目錄、SQL 寫不進去，無法執行）；
+    #   建 Merge 引擎表指向 system.query_log 可得到列數（讀不到內容）。
+    users:
+      default/password: ""
+      # default 不設 networks/ip → operator 預設：::1、127.0.0.1、各 CHI pod 的 IP 與反解為 CHI pod 的來源（host_regexp）。
+      # cluster secret 之後 replica 互轉不再以它認證；剩 operator_country 字典連 localhost、維運 kubectl exec。
+      # 2026-11-11 拿掉原本的 "::/0"（這次入侵的根因之一）；之前各服務已切到專屬帳號，且確認沒有外部來源在用 default。
+      # 不要再把 ::/0 或任何網段加回來；新服務一律用 scripts/ch-app-users.sh 建專屬帳號。
+      # otel-collector 與 schema migrator 用（chart 的 externalClickhouse.user）。SigNoz query-service 自 2026-11-11 起改用
+      # 只讀的 signoz_query（signoz/values.yaml 的 signoz.env 覆寫 DSN）：signoz 的 DDL 權限不再對 SigNoz 使用者開放。
+      # REMOTE：migrator 用 clusterAllReplicas() 檢查各 replica 的 schema_migrations、建 Distributed 表也要；
+      #   cluster secret 生效後才安全（見上方說明）。profile app：禁止自訂 disk。
+      # 讀寫與改結構限 signoz_*；ON CLUSTER 需要 CLUSTER；system 表只給用得到的（不含 query_log／text_log／users／zookeeper）。
+      # 注意：一條 GRANT 只能一個對象（ON a, b 會讓整份 users 設定載入失敗、重啟可能起不來），新增 system 表請另起一行。
+      signoz/password_sha256_hex: "6a6506433ba13393db698932198d1c822641c9627cfe148d87c38d8070b2b334"
+      # 新 cluster 的 VPC 網段（舊 cluster 是 10.168.0.0/16）。2026-12-18 確認：sre-internal-eks 在 vpc-06dce1467c61f2ffe，
+      # 只有 10.12.0.0/16 一段（沒有 custom networking 的第二網段），pod IP 也是 10.12.x.x。要改三個帳號一起改。
+      # 網路層另有 SRE 的 NetworkPolicy：只有 sre-signoz 的 workload=signoz pod 連得到 9000／8123。
+      signoz/networks/ip:
+        - "10.12.0.0/16"
+      signoz/profile: app
+      signoz/quota: default
+      signoz/grants/query:
+        - "GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW, DROP TABLE, DROP VIEW, TRUNCATE, OPTIMIZE, SHOW, dictGet ON signoz_*.*"
+        # migrator bootstrap 只對「不存在的」這幾個庫下 CREATE DATABASE（signoz-otel-collector 原始碼 schema_migrator/manager.go 的 Databases；
+        # v0.144.x 是 6 個，v0.166.0 多了 signoz_audit，少了它 migrate bootstrap 直接 497 中止——2026-12-21 本機實測）。
+        # 限定名稱後 signoz 建不出新庫（例如 Replicated 引擎的庫，其 cluster 沒有 secret、可借 default）。新版 SigNoz 若新增庫再補一行。
+        # 舊 cluster（CRD/clickhouse.yaml，SigNoz 0.149）不需要 signoz_audit，升級前才要補。
+        - "GRANT CREATE DATABASE ON signoz_traces.*"
+        - "GRANT CREATE DATABASE ON signoz_metrics.*"
+        - "GRANT CREATE DATABASE ON signoz_logs.*"
+        - "GRANT CREATE DATABASE ON signoz_metadata.*"
+        - "GRANT CREATE DATABASE ON signoz_analytics.*"
+        - "GRANT CREATE DATABASE ON signoz_meter.*"
+        - "GRANT CREATE DATABASE ON signoz_audit.*"
+        - "GRANT CLUSTER ON *.*"
+        - "GRANT REMOTE ON *.*"
+        - "GRANT SELECT ON system.clusters"
+        - "GRANT SELECT ON system.databases"
+        - "GRANT SELECT ON system.tables"
+        - "GRANT SELECT ON system.columns"
+        - "GRANT SELECT ON system.zookeeper_connection"
+        - "GRANT SELECT ON system.disks"
+        - "GRANT SELECT ON system.one"
+        - "GRANT SELECT ON system.data_skipping_indices"
+        - "GRANT SELECT ON system.replicas"
+        - "GRANT SELECT ON system.processes"
+        - "GRANT SELECT ON system.parts"
+        - "GRANT SELECT ON system.mutations"
+        - "GRANT SELECT ON system.distributed_ddl_queue"
+        - "GRANT SELECT ON system.storage_policies"
+        - "GRANT SELECT ON system.dictionaries"
+        - "GRANT SELECT ON system.macros"
+        - "GRANT SELECT ON system.settings"
+        - "GRANT SELECT ON system.merges"
+        # migrator DROP COLUMN 前會等 Distributed 佇列清空（signoz-otel-collector schema_migrator WaitForDistributionQueue）
+        - "GRANT SELECT ON system.distribution_queue"
+      # SigNoz query-service 專用（2026-11-11 拆帳號）：SigNoz 有「登入者可跑任意 SQL」的已知問題（#12417，0.149 仍未修），
+      # 這個帳號的權限＝所有登入 SigNoz 的人的權限。2026-11-01～06 query_log：query-service 只送 SELECT 與 SHOW CREATE，
+      # 讀 signoz_* 的表、system.one、dictGet signoz_traces.operators，沒有 table function、沒有寫入。
+      # 不給：DDL／INSERT／REMOTE／URL／S3（profile app_ro readonly=2 另外整個擋掉寫入）、query_log／processes 等看得到別人查詢的系統表。
+      # 新版 SigNoz 若讀到其他系統表會報 497，查 query_log 確認用途後再補（不要整包複製 signoz 的清單）。
+      # 刻意會失效的 SigNoz 功能（要寫入或改結構；不要為了它們補權限）：Settings 保留期頁的修改（ALTER MODIFY TTL；頁面本身因下方 system.disks 兩欄可顯示）、
+      #   把欄位加到 selected fields（ALTER ADD COLUMN／INDEX）、改 metrics metadata（INSERT）、logs JSON body promote、
+      #   告警的 rule state history（寫 signoz_analytics；真要用告警時再評估「INSERT 單表」並換成沒有 readonly 的 profile）。
+      #   logs JSON body 的 ListJSONIndexes 用 clusterAllReplicas（要 REMOTE），也不要給。
+      signoz_query/password_sha256_hex: "556c15609bca9470413f76475ad2986be2e60b6752e5bfee49a84525a7ca2ee5"
+      signoz_query/networks/ip:
+        - "10.12.0.0/16"
+      signoz_query/profile: app_ro
+      signoz_query/quota: default
+      signoz_query/grants/query:
+        - "GRANT SELECT, SHOW, dictGet ON signoz_*.*"
+        - "GRANT SELECT ON system.one"
+        - "GRANT SELECT ON system.databases"
+        - "GRANT SELECT ON system.tables"
+        - "GRANT SELECT ON system.columns"
+        # SigNoz 設定頁（預設分頁是保留期）開頁就讀 SELECT name, type FROM system.disks，被擋會整頁轉圈（0.149 實測）。
+        # 只給這兩欄：看不到路徑、空間；保留期頁改 TTL 仍會被 readonly=2 擋下。
+        - "GRANT SELECT(name, type) ON system.disks"
+      # BI 每日匯出（bi-export-chart）：只讀 signoz_index_v3，s3() 寫出（目標主機由 remote_url_allow_hosts 限制）。
+      bi_export/password_sha256_hex: "986354464a76e5412ef1c6fa7e6a8ffc2e1883d3bf209aa8c499337b6df24cc5"
+      bi_export/networks/ip:
+        - "10.12.0.0/16"
+      # app_bi＝app＋允許 s3() 用 IRSA（26.7 起要明確開，見 profiles）
+      bi_export/profile: app_bi
+      bi_export/quota: default
+      bi_export/grants/query:
+        - "GRANT SELECT ON signoz_traces.signoz_index_v3"
+        - "GRANT S3, CREATE TEMPORARY TABLE ON *.*"
+        - "GRANT SELECT ON system.parts"
+        - "GRANT SELECT ON system.tables"
+        - "GRANT SELECT ON system.columns"
+        - "GRANT SELECT ON system.one"
+  defaults:
+    templates:
+      podTemplate: clickhouse-pod
+      dataVolumeClaimTemplate: data-volume
+  templates:
+    podTemplates:
+      - name: clickhouse-pod
+        metadata:
+          labels:
+            # SRE 規則：用 signoz-s3-reader 的 pod 必須同時帶 project／workload=clickhouse／s3-access=enabled（缺一個 StatefulSet 就被拒）；
+            # s3-access=enabled 也是 NetworkPolicy signoz-s3-sts 放行 S3／STS 443 的鑰匙，workload=clickhouse 是 Keeper 9181、DAL 8080 的鑰匙。
+            project: sre-signoz-clickhouse
+            workload: clickhouse
+            s3-access: enabled
+        spec:
+          # SRE 建的 SA（IRSA role sre-internal-eks-signoz-s3-access，只能存取冷層與 BI 兩個 bucket）。
+          serviceAccountName: signoz-s3-reader
+          containers:
+            - name: clickhouse
+              image: clickhouse/clickhouse-server:26.8.71.3
+              # 啟動探針：CH 載入大量 parts + s3 access check 啟動慢，給 5 分鐘寬容，
+              # 期間暫停 liveness/readiness，避免啟動未完成就被 probe 砍造成 CrashLoopBackOff。
+              startupProbe:
+                httpGet:
+                  path: /ping
+                  port: 8123
+                periodSeconds: 5
+                failureThreshold: 60
+              # memory limit 必須 ≤ node allocatable（c6a.2xlarge 實體 15.25 GiB；新 cluster 實測 allocatable 7910m／14976368Ki ≈ 14.28 GiB）。
+              # 原本 23Gi 超過實體記憶體等於沒設：失控時不是只砍這個 container，而是整台 node OOM。
+              # 同台還有 DaemonSet（aws-node、kube-proxy、ebs-csi-node、fluent-bit、node-exporter）與其中一台的 operator（~0.2Gi）。
+              resources:
+                requests:
+                  cpu: "2.5"
+                  memory: "12Gi"
+                limits:
+                  cpu: "7"
+                  memory: "13Gi"
+          # SRE 規則：sre-clickhouse 的 pod 必須 nodeSelector project=sre-signoz-clickhouse、workload=clickhouse。
+          nodeSelector:
+            project: sre-signoz-clickhouse
+            workload: clickhouse
+          # 不寫 effect：同時容忍 node 上 dedicated=signoz-clickhouse 的 NoSchedule 與 NoExecute。
+          tolerations:
+            - key: dedicated
+              operator: Equal
+              value: signoz-clickhouse
+          # 兩顆 replica 一定分在兩台（1a／1b 各一）：舊 cluster 靠 role=chi-signoz 的 node 剛好兩台，這裡明寫。
+          # 擠在同一台的話，那台壞掉兩份資料一起停，request 12Gi×2 也放不下、第二顆會 Pending。
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      clickhouse.altinity.com/chi: signoz
+                  topologyKey: kubernetes.io/hostname
+    volumeClaimTemplates:
+      - name: data-volume
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              # 500Gi（舊 cluster 300Gi）：2026-12-21 舊 cluster 實測 default disk 每 2～3 天塞到 move_factor 門檻（剩 29 GiB）被迫
+              #   把 index_v3 提早搬 S3。應有需求：index_v3 本機 3 天 ~90 GiB＋MV 彙總表（ttlDays 90）~76＋metrics ~15＋
+              #   系統 log（上方 TTL 後）~45＋其他 ~18 ≈ 245 GiB，流量每月約 +15%。gp3 可線上加大、不能縮。
+              storage: 500Gi
+          storageClassName: signoz-gp3
