@@ -1,0 +1,210 @@
+# 新 cluster（sre-internal-eks）SigNoz chart 1.1.2（SigNoz v0.156.0、collector／migrator v0.166.0）的 values。
+# 部署一律用 scripts/signoz-deploy.sh（KCTX=<context> 先檢查＋看差異，確認後加 CONFIRM=yes）；不要直接下 helm upgrade：
+#   會跳過 render 檢查、差異確認與部署後核對，而且沒帶 --kube-context 會打到目前預設的 cluster。
+# 舊 cluster 的 signoz/values.yaml 是 chart 0.x 的結構，不能直接沿用（1.x 改了 probe、extraArgs、env 等寫法，chart 的 validate 會擋）。
+# 本機驗證：bash scripts/ch-newver/run.sh all（環境變數、collector 設定、migrator 步驟都取自這份 values 的 helm template，不是手抄）。
+#
+# 這份 chart 只裝 SigNoz（UI／query-service）、otel collector、schema migrator Job。ClickHouse／Keeper 是 Phase A 另外建的
+# （sre-internal-eks/clickhouse.yaml、clickhouse-keeper.yaml），chart 內建的一律關掉；otel-gateway 用 repo 的 otel-gateway-chart。
+#
+# SRE 的防護（2026-12-18 讀過）決定了下面每個 pod 都要有的三樣東西：
+#   nodeSelector project=sre-signoz-clickhouse + workload=signoz：ValidatingAdmissionPolicy signoz-project-placement 要求，缺了 pod 建不出來；
+#   toleration dedicated=signoz：m6a 三台有這個 taint；
+#   pod label project=sre-signoz-clickhouse + workload=signoz：NetworkPolicy signoz-to-clickhouse／signoz-to-kafka 只放行帶這兩個 label 的 pod。
+
+clickhouse:
+  enabled: false
+keeper:
+  enabled: false
+zookeeper:
+  enabled: false
+signoz-otel-gateway:
+  enabled: false
+postgresql:
+  enabled: false   # SigNoz 自己的資料（帳號、dashboard、告警）用 SQLite，存在 signoz 的 PVC（同舊 cluster）
+redpanda:
+  enabled: false
+hooks:
+  uninstall:
+    # 這個 hook 會在 helm uninstall 前刪掉 ClickHouseInstallation／ClickHouseKeeperInstallation。現在 clickhouse.enabled=false 時
+    # chart 不會產生它，但明寫關掉：以後誰把 clickhouse.enabled 打開，uninstall 也不會順手刪掉 Phase A 建的 ClickHouse。
+    enabled: false
+
+externalClickhouse:
+  # CHI signoz 的 cluster 層 Service（operator 命名 clickhouse-<CHI 名稱>），在 sre-clickhouse。
+  host: clickhouse-signoz.sre-clickhouse.svc.cluster.local
+  cluster: cluster
+  # collector 與 migrator 用 signoz（有 signoz_* 的 DDL，權限見 clickhouse.yaml users）；SigNoz UI 在下方 signoz.env 換成只讀的 signoz_query。
+  # 密碼在 sre-signoz 的 Secret（scripts/ch-app-users.sh BOOTSTRAP 建的），不進 git。只用英數字：DSN 把密碼放在 URL 的 userinfo。
+  user: signoz
+  existingSecret: clickhouse-signoz
+  existingSecretPasswordKey: password
+  httpPort: 8123
+  tcpPort: 9000
+
+telemetryStoreMigrator:
+  # 1.x 的 migrator 是一般 Job（不是 helm hook），每個 release revision 一個新 Job（名稱帶 revision），helm upgrade 不會被它卡住；
+  # collector 的 init container（migrate sync check）會等 migration 完成才啟動。
+  # ClickHouse 有 2 replica，enableReplication 必須 true（明寫，避免哪天預設改變）。
+  enabled: true
+  enableReplication: true
+  timeout: 10m
+  ttlSecondsAfterFinished: 604800   # 完成的 Job 留 7 天看 log，之後自動清（不設會每次升版多留一個）
+  pod:
+    labels:
+      project: sre-signoz-clickhouse
+      workload: signoz
+  nodeSelector:
+    project: sre-signoz-clickhouse
+    workload: signoz
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: signoz
+
+otelCollector:
+  replicaCount: 2
+  # 用量依據：舊 cluster 2026-10 Prometheus 7 天峰值 ≤ 0.52 核／≤ 637Mi（見 memory「SigNoz 資源基準」）。
+  # 刻意不設 limit：config 沒有 memory_limiter、kafka receiver 沒開 message_marking，被 OOM kill 時手上的 batch 會掉；要加 limit 先補這兩項。
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+  # 關掉 OpAMP（同舊 cluster）：chart 預設讓 collector 連 SigNoz :4320 接受遠端下發設定。SigNoz 有「登入者可跑任意 SQL」等已知問題，
+  # 不讓它能改寫 collector（collector 手上有 signoz 的 DDL 帳號與 Kafka 連線）。代價：UI 的 log pipelines／span mapper 設定不會生效。
+  # chart 的 args 先放 --manager-config=<檔案>，這裡的空值排在後面、覆蓋前者。
+  extraArgs:
+    - "--manager-config="
+  # collector 不需要讀 k8s API（pipeline 沒有 k8sattributes），不建 chart 預設的 ClusterRole（pods／nodes／namespaces 全叢集 list/watch）。
+  clusterRole:
+    create: false
+  # 只從 Kafka 收資料：對外入口只有 otel-gateway（service.name 允許名單、GeoIP、client.address 防偽造都在 gateway 做）。
+  # chart 預設在 collector 開的 OTLP／Jaeger／Heroku／JSON 接收埠全部關掉，叢集內也不能繞過 gateway 直接寫入。
+  ports:
+    otlp:
+      enabled: false
+    otlp-http:
+      enabled: false
+    jaeger-thrift:
+      enabled: false
+    jaeger-grpc:
+      enabled: false
+    logsheroku:
+      enabled: false
+    logsjson:
+      enabled: false
+  pod:
+    labels:
+      project: sre-signoz-clickhouse
+      workload: signoz
+      # 給 SRE 收窄 Kafka 放行用（目前 signoz-to-kafka 放行所有 workload=signoz，含 SigNoz UI）；otel-gateway 也帶這個 label。
+      kafka-access: enabled
+  nodeSelector:
+    project: sre-signoz-clickhouse
+    workload: signoz
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: signoz
+  config:
+    receivers:
+      # null＝從 chart 預設設定裡刪掉這些 receiver（不只是不放進 pipeline）
+      otlp: null
+      jaeger: null
+      httplogreceiver/heroku: null
+      httplogreceiver/json: null
+      # 新 cluster 的 Kafka：ns kafka 自架（非 Strimzi），無認證、PLAINTEXT；topic 由使用者在 kafka-ui 建（6／4／2 partitions、RF2、
+      # min.insync 1、retention 1 天、max.message.bytes 5242880）。kafka receiver v0.166 只認 topics（清單），舊的 topic 會讓 collector 起不來。
+      kafka/traces:
+        brokers:
+          - kafka-bootstrap.kafka.svc.cluster.local:9093
+        traces:
+          topics:
+            - signoz-traces-v1
+          encoding: otlp_proto
+        group_id: signoz-traces-consumer
+        initial_offset: earliest
+      kafka/logs:
+        brokers:
+          - kafka-bootstrap.kafka.svc.cluster.local:9093
+        logs:
+          topics:
+            - signoz-logs-v1
+          encoding: otlp_proto
+        group_id: signoz-logs-consumer
+        initial_offset: earliest
+      kafka/metrics:
+        brokers:
+          - kafka-bootstrap.kafka.svc.cluster.local:9093
+        metrics:
+          topics:
+            - signoz-metrics-v1
+          encoding: otlp_proto
+        group_id: signoz-metrics-consumer
+        initial_offset: earliest
+    service:
+      pipelines:
+        traces:
+          receivers:
+            - kafka/traces
+        metrics:
+          receivers:
+            - kafka/metrics
+        logs:
+          receivers:
+            - kafka/logs
+
+signoz:
+  replicaCount: 1
+  # 只給叢集內用；對外入口（internal NLB＋HAProxy）另外建，見 Phase B 第 5 項。
+  service:
+    type: ClusterIP
+  # 舊 cluster 2026-10 Prometheus 7 天：CPU ≤ 0.01 核、記憶體 ≤ 116Mi；limit 留 2Gi 給大範圍 dashboard 查詢的尖峰。
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 2Gi
+  persistence:
+    enabled: true
+    storageClass: signoz-gp3
+    size: 20Gi
+  pod:
+    labels:
+      project: sre-signoz-clickhouse
+      workload: signoz
+  nodeSelector:
+    project: sre-signoz-clickhouse
+    workload: signoz
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: signoz
+  # 環境變數規則：SIGNOZ_ 前綴、_ 分層、__ 代表字面底線；key 會轉大寫。1.x chart 依 $(VAR) 引用自動排序，不必再用 zz_ 前綴排順序。
+  # 下列設定名稱與預設值 2026-12-21 對過 v0.156.0 原始碼（pkg/pprof、statsreporter、analytics、apiserver、identn）。
+  env:
+    # SigNoz 有「登入者可跑任意 SQL」的已知問題，這個連線的權限＝所有登入者的權限 → 只讀的 signoz_query（readonly=2，權限見 clickhouse.yaml）。
+    # 直接覆寫 chart 的 CLICKHOUSE_USER／CLICKHOUSE_PASSWORD：chart 的 DSN 由這兩個組成，所以 DSN 自動變成 signoz_query，
+    # 而且 signoz（DDL）的密碼不再出現在這個容器裡（舊 cluster 的 chart 寫死注入，這是那時的已知限制）。
+    clickhouse_user: signoz_query
+    clickhouse_password:
+      valueFrom:
+        secretKeyRef:
+          name: clickhouse-signoz-query
+          key: password
+    # pprof 預設開在 0.0.0.0:6060、無認證，同 namespace 的 pod 都打得到。
+    signoz_pprof_enabled: false
+    # statsreporter 預設開：每 6 小時把 org 名稱、各元件數量、每位使用者的 name／email 送到 Segment。
+    signoz_statsreporter_enabled: false
+    signoz_analytics_enabled: false
+    # 預設就是關；明寫釘住（開了可以冒用任何使用者身分）。
+    signoz_identn_impersonation_enabled: false
+    # （meterreporter 沒有開關：只在 org 有有效 license 時才回報，社群版沒有 license → 每輪直接跳過。另外 sre-signoz 對外連線
+    #  只放行 DNS、ClickHouse、Kafka、10.120/16，SigNoz 本來就連不到網際網路。）
+    # 請求可帶 timeout，SigNoz 以「秒數＋5」當 max_execution_time 送給 ClickHouse；signoz_query 上限 300 秒 → 壓在 290（290＋5 ≤ 300）。
+    signoz_apiserver_timeout_max: 290s
+    # 0.156 預設排除清單是 logs tail、livetail、/api/v1/export_raw_data；匯出被排除時自己用 10 分鐘 → max_execution_time≈605 → 一律 452。
+    # 把它移出清單（逗號分隔），改吃預設 60 秒／上限 290 秒；代價是超過這時間的大匯出會被中斷。
+    signoz_apiserver_timeout_excluded__routes: "/api/v1/logs/tail,/api/v3/logs/livetail"

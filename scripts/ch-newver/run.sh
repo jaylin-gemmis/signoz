@@ -12,6 +12,10 @@
 # 刻意不同的地方（測不到的部分見最後的說明）：
 #   s3_cold 冷層改指本機 SeaweedFS（測試專用設定檔 zz-chnv-test-s3.xml，只覆蓋 endpoint 與認證）；
 #   BOOTSTRAP 寫雜湊的是 $CHNV_DIR/repo 裡的複本，不會改到 repo 的 CRD。
+# SigNoz（migrator、collector、UI）：helm template＋sre-internal-eks/signoz-values.yaml 的產出照樣執行——env（含 Secret、$(VAR)）、
+#   args、collector 設定都取自 render（render-env.rb），不是手抄；容器掛上正式的 DNS 名稱（ClickHouse Service、Kafka bootstrap），
+#   values 不必為測試改任何字。資料路徑同線上：OTLP → producer（gateway chart 的 kafka exporter 設定）→ Kafka → collector → ClickHouse。
+#   Kafka 是單機 apache/kafka（KRaft、PLAINTEXT、RF 1），topic 名稱／partition／max.message.bytes 同 kafka-ui 建的。
 #
 # 用法（在 repo 任何位置）：
 #   bash scripts/ch-newver/run.sh all       prepare → up → migrate → init-mv → ingest → signoz → verify → bi
@@ -19,6 +23,8 @@
 #   bash scripts/ch-newver/run.sh down      刪掉所有測試容器與網路（快取保留在 $CHNV_CACHE）
 # 需要：docker、go、helm、ruby、curl、rsync。第一次會下載 operator 原始碼與兩個 chart（放 ~/.cache/ch-newver）。
 set -euo pipefail
+# 內嵌 ruby -e 有中文字面：不論操作人員的 locale（LC_ALL=C 時 Ruby 會當 US-ASCII 報 invalid multibyte char），原始碼一律當 UTF-8
+export RUBYOPT="-Ku${RUBYOPT:+ $RUBYOPT}"
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 CACHE=${CHNV_CACHE:-$HOME/.cache/ch-newver}
@@ -29,7 +35,14 @@ SUBNET=10.12.250.0/24
 IP_CH=(10.12.250.11 10.12.250.12)
 IP_KEEPER=(10.12.250.21 10.12.250.22 10.12.250.23)
 BI_S3_HOST=signozformat-data.s3.ap-southeast-1.amazonaws.com   # 與 CHI remote_url_allow_hosts 相同
-IP_S3=10.12.250.30 IP_SIGNOZ=10.12.250.40 IP_COLLECTOR=10.12.250.41 IP_DAL=10.12.250.31
+IP_S3=10.12.250.30 IP_SIGNOZ=10.12.250.40 IP_COLLECTOR=10.12.250.41 IP_DAL=10.12.250.31 IP_KAFKA=10.12.250.50 IP_PRODUCER=10.12.250.42
+# 線上的 DNS 名稱（signoz-values.yaml 寫的就是這兩個；values 改了而這裡沒跟上，測試會連不到而失敗——這是刻意的）
+CH_SVC=clickhouse-signoz.sre-clickhouse.svc.cluster.local
+KAFKA_HOST=kafka-bootstrap.kafka.svc.cluster.local KAFKA_PORT=9093
+# kafka-ui 上建的 topic（2026-12-21）：名稱 partitions（max.message.bytes 5242880、retention 1 天；本機單 broker 所以 RF 1）
+KAFKA_TOPICS=("signoz-traces-v1 6" "signoz-logs-v1 4" "signoz-metrics-v1 2")
+KAFKA_IMG=apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7
+SZ_VALUES=$REPO/sre-internal-eks/signoz-values.yaml
 OPERATOR_POD_IP=10.12.250.250   # operator 帳號只允許這個 IP（沒有容器用它）
 OP_VER=0.27.4
 SZ_CHART_VER=1.1.2
@@ -137,17 +150,37 @@ stage_prepare() {
       (d["data"] || {}).each { |f, c| File.write(File.join(dir, f), c) }
     end
     abort "operator render 少了 configmap：#{m.keys - seen}" unless (m.keys - seen).empty?' "$CACHE/operator-render.yaml" "$CACHE/chop"
-  # SigNoz chart：取 collector 設定與各元件 image（values 用 chart 預設＋外部 ClickHouse；新 cluster 的 values 還沒寫）
-  helm template signoz "$CACHE/charts/signoz-$SZ_CHART_VER/signoz" -n sre-signoz --set clickhouse.enabled=false \
-    --set externalClickhouse.host=chi-signoz-cluster-0-0 --set externalClickhouse.cluster=cluster \
-    --set externalClickhouse.user=signoz --set externalClickhouse.password=unused > "$CACHE/signoz-render.yaml"
+  render_signoz
+  echo "  operator ${OP_VER}、SigNoz chart ${SZ_CHART_VER} 的 image：$(tr '\n' ' ' < "$CACHE/signoz-images.txt")"
+}
+# SigNoz chart 用新 cluster 的 values render（每個用到它的 stage 都重 render：values 改了不必重跑 prepare）。
+#   collector 的 ConfigMap 攤成 $CACHE/collector-conf/（掛到容器 /conf，同 chart 的 volume）；各元件 image 存 signoz-images.txt。
+render_signoz() {
+  [[ -d $CACHE/charts/signoz-$SZ_CHART_VER/signoz ]] || die "沒有 SigNoz chart（先跑 prepare）"
+  helm template signoz "$CACHE/charts/signoz-$SZ_CHART_VER/signoz" -n sre-signoz -f "$SZ_VALUES" > "$CACHE/signoz-render.yaml" \
+    || die "helm template signoz（${SZ_VALUES}）失敗"
+  rm -rf "$CACHE/collector-conf"; mkdir -p "$CACHE/collector-conf"
   ruby -ryaml -e '
     docs = YAML.load_stream(File.read(ARGV[0])).compact
     cm = docs.find { |d| d["kind"] == "ConfigMap" && (d["data"] || {}).key?("otel-collector-config.yaml") } or abort "找不到 collector 設定"
-    File.write(ARGV[1], cm["data"]["otel-collector-config.yaml"])
+    cm["data"].each { |f, c| File.write(File.join(ARGV[1], f), c) }
     imgs = docs.flat_map { |d| (d.dig("spec","template","spec","containers") || []) + (d.dig("spec","template","spec","initContainers") || []) }.map { |c| c["image"] }.uniq
-    File.write(ARGV[2], imgs.join("\n") + "\n")' "$CACHE/signoz-render.yaml" "$CACHE/collector-config.yaml" "$CACHE/signoz-images.txt"
-  echo "  operator ${OP_VER}、SigNoz chart ${SZ_CHART_VER} 的 image：$(tr '\n' ' ' < "$CACHE/signoz-images.txt")"
+    File.write(ARGV[2], imgs.join("\n") + "\n")' "$CACHE/signoz-render.yaml" "$CACHE/collector-conf" "$CACHE/signoz-images.txt"
+}
+# render_env <Kind> <名稱> <容器> <env 檔名> [field.<path>=<值> …]：render 裡該容器的 env → $CHNV_DIR/env/<檔名>（600）；stdout 印 args（JSON）
+render_env() {
+  local kind=$1 name=$2 c=$3 f=$CHNV_DIR/env/$4; shift 4; mkdir -p "$CHNV_DIR/env"
+  CHNV_DIR=$CHNV_DIR ruby "$HERE/render-env.rb" "$CACHE/signoz-render.yaml" "$kind" "$name" "$c" "$f" "$@" || die "解析 ${kind}/${name}/${c} 的 env 失敗"
+}
+json_args() { ruby -rjson -e 'JSON.parse(ARGV[0]).each { |a| print a, "\0" }' "$1"; }   # JSON → NUL 分隔（給 read -d ""）
+# split_argv <render_env 的輸出>：RR_EP＝docker run 的 entrypoint 選項（k8s 有 command 時為 --entrypoint <command[0]>，否則空）、
+#   RR_ARGV＝接在 image 後面的參數（command[1..]＋args）。兩者都用 ${X[@]+"${X[@]}"} 展開（bash 3.2 的空陣列＋set -u）。
+split_argv() {
+  local i first=1; RR_EP=(); RR_ARGV=()
+  while IFS= read -r -d '' i; do
+    if ((first)); then first=0; [[ -z $i ]] || RR_EP=(--entrypoint "$i"); else RR_ARGV+=("$i"); fi
+  done < <(json_args "$1")
+  ((first == 0)) || die "render_env 沒有輸出 argv"
 }
 signoz_img() { grep -E "/signoz/signoz:|^signoz/signoz:" "$CACHE/signoz-images.txt" | head -1; }
 collector_img() { grep -E "signoz-otel-collector:" "$CACHE/signoz-images.txt" | head -1; }
@@ -199,6 +232,23 @@ stage_up() {
     -v "$HERE/fake-dal.xml:/etc/clickhouse-server/config.d/zz-fake-dal.xml:ro" "$CH_IMG" >/dev/null
   wait_for 60 "假 DAL" docker exec chnv-dal bash -c "exec 3<>/dev/tcp/127.0.0.1/8080"
 
+  log "Kafka（${KAFKA_IMG%@*}，KRaft 單機、PLAINTEXT ${KAFKA_HOST}:${KAFKA_PORT}、不自動建 topic）"
+  docker run -d --name chnv-kafka --hostname chnv-kafka --network "$CHNV_NET" --ip "$IP_KAFKA" "${LBL[@]}" --network-alias "$KAFKA_HOST" \
+    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:9094 \
+    -e KAFKA_LISTENERS="PLAINTEXT://:${KAFKA_PORT},CONTROLLER://127.0.0.1:9094" -e KAFKA_ADVERTISED_LISTENERS="PLAINTEXT://${KAFKA_HOST}:${KAFKA_PORT}" \
+    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+    -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
+    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+    "$KAFKA_IMG" >/dev/null
+  wait_for 90 "Kafka" docker exec chnv-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server "127.0.0.1:${KAFKA_PORT}" --list
+  local t tn tp
+  for t in "${KAFKA_TOPICS[@]}"; do
+    read -r tn tp <<<"$t"
+    docker exec chnv-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server "127.0.0.1:${KAFKA_PORT}" --create --topic "$tn" \
+      --partitions "$tp" --replication-factor 1 --config max.message.bytes=5242880 --config retention.ms=86400000 >/dev/null || die "建 topic ${tn} 失敗"
+  done
+  echo "  topics：$(docker exec chnv-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server "127.0.0.1:${KAFKA_PORT}" --describe 2>/dev/null | awk '/PartitionCount/{printf "%s(%s) ", $2, $6}')"
+
   # repo 複本：BOOTSTRAP 會把雜湊寫進 CRD，不能動到真的檔案；舊 CRD 要在（檢查沒沿用舊密碼）
   mkdir -p "$CHNV_DIR/repo/scripts" "$CHNV_DIR/repo/CRD" "$CHNV_DIR/repo/sre-internal-eks"
   cp "$REPO/scripts/ch-app-users.sh" "$CHNV_DIR/repo/scripts/"
@@ -235,7 +285,7 @@ stage_up() {
   for i in 0 1; do
     p=${CH_PODS[$i]}
     docker run -d --name "$p" --hostname "$p" --network "$CHNV_NET" --ip "${IP_CH[$i]}" "${LBL[@]}" \
-      --network-alias "${CH_HOSTS[$i]}" --network-alias clickhouse-signoz --memory 4g \
+      --network-alias "${CH_HOSTS[$i]}" --network-alias "$CH_SVC" --network-alias clickhouse-signoz --memory 4g \
       --env-file "$CHNV_DIR/env/cluster-secret" -e CLICKHOUSE_SKIP_USER_SETUP=1 \
       -v "$CHNV_DIR/mnt/$p/config.d:/etc/clickhouse-server/config.d:ro" \
       -v "$CHNV_DIR/mnt/$p/users.d:/etc/clickhouse-server/users.d:ro" \
@@ -250,18 +300,22 @@ stage_up() {
   done
 }
 
-# ---------------------------------------------------------------- migrate：SigNoz telemetrystore migrator（以 signoz 帳號）
+# ---------------------------------------------------------------- migrate：chart 的 telemetrystore-migrator Job（以 signoz 帳號）
 stage_migrate() {
-  local img; img=$(collector_img)
-  log "SigNoz migrator（${img}，帳號 signoz，同 chart 1.x 的 Job：ready → bootstrap → sync up → async up）"
-  local ef; ef=$(envfile migrator "SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN=tcp://signoz:$(pw_of signoz)@${CH_HOSTS[0]}:9000" \
-    SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_CLUSTER=cluster SIGNOZ_OTEL_COLLECTOR_TIMEOUT=10m SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_REPLICATION=true)
-  local step
-  for step in "ready" "bootstrap" "sync up" "async up"; do
-    echo "  -- migrate ${step}"
-    # shellcheck disable=SC2086
-    docker run --rm --network "$CHNV_NET" "${LBL[@]}" --env-file "$ef" "$img" migrate $step > "$CHNV_DIR/migrate-${step// /-}.log" 2>&1 \
-      || { tail -30 "$CHNV_DIR/migrate-${step// /-}.log"; die "migrate ${step} 失敗（完整紀錄 $CHNV_DIR/migrate-${step// /-}.log）"; }
+  need_work; render_signoz
+  local job c args i name img
+  job=$(ruby -ryaml -e 'puts YAML.load_stream(File.read(ARGV[0])).compact.find { |d| d["kind"] == "Job" && d["metadata"]["name"].start_with?("signoz-telemetrystore-migrator") }&.dig("metadata", "name")' "$CACHE/signoz-render.yaml")
+  [[ -n $job ]] || die "render 裡沒有 migrator Job（telemetryStoreMigrator.enabled？）"
+  log "SigNoz migrator（Job ${job}，$(collector_img)；容器依序同 Job：init containers → 主容器）"
+  local -a steps=(); while IFS= read -r c; do steps+=("$c"); done < <(ruby -ryaml -e 'd = YAML.load_stream(File.read(ARGV[0])).compact.find { |x| x["kind"] == "Job" && x["metadata"]["name"] == ARGV[1] }
+    s = d["spec"]["template"]["spec"]; (s["initContainers"].to_a + s["containers"]).each { |c| puts "#{c["name"]} #{c["image"]}" }' "$CACHE/signoz-render.yaml" "$job")
+  for c in "${steps[@]}"; do
+    read -r name img <<<"$c"
+    args=$(render_env Job "$job" "$name" "migrator-$name")
+    split_argv "$args"
+    echo "  -- ${name}：${RR_EP[*]:-} ${RR_ARGV[*]:-}"
+    docker run --rm --network "$CHNV_NET" "${LBL[@]}" --env-file "$CHNV_DIR/env/migrator-$name" ${RR_EP[@]+"${RR_EP[@]}"} "$img" ${RR_ARGV[@]+"${RR_ARGV[@]}"} > "$CHNV_DIR/migrate-$name.log" 2>&1 \
+      || { tail -30 "$CHNV_DIR/migrate-$name.log"; die "migrator ${name} 失敗（完整紀錄 $CHNV_DIR/migrate-$name.log）"; }
   done
   for p in "${CH_PODS[@]}"; do
     echo "  ${p}：$(chq "$p" "SELECT count() FROM system.tables WHERE database LIKE 'signoz_%'") 張表"
@@ -279,27 +333,80 @@ stage_init_mv() {
   chq "${CH_PODS[0]}" "SELECT hostName(), name, status, type FROM clusterAllReplicas('cluster', system.dictionaries) ORDER BY 1, 2 FORMAT PrettyCompactMonoBlock"
 }
 
-# ---------------------------------------------------------------- ingest：collector（chart 預設設定）＋送 OTLP
+# ---------------------------------------------------------------- ingest：OTLP → producer → Kafka → collector（render）→ ClickHouse
+# listen_ports <容器>：該容器 network namespace 裡等待連入的 socket，每行「tcp|udp 位址:埠」。借 CH image 的 bash 讀 /proc/net/*
+#   （collector image 沒有 shell）。TCP 取 LISTEN（0A）、UDP 取未連線（07）；排除 Docker 內建 DNS（127.0.0.11 的動態埠，每個容器都有）。
+listen_ports() {
+  docker run --rm --network "container:$1" "${LBL[@]}" --entrypoint bash "$CH_IMG" \
+    -c 'for f in tcp tcp6 udp udp6; do sed "s/^/$f /" /proc/net/$f 2>/dev/null; done' \
+    | ruby -ne '
+      proto, _, local, _, st = $_.split
+      next unless (proto.start_with?("tcp") && st == "0A") || (proto.start_with?("udp") && st == "07")
+      a, p = local.split(":")
+      ip = if a.size == 8 then [a].pack("H*").unpack("C4").reverse.join(".")
+           elsif a =~ /\A0+\z/ then "::"
+           elsif a == "00000000000000000000000001000000" then "::1"
+           elsif a.start_with?("0000000000000000FFFF0000") then [a[-8..]].pack("H*").unpack("C4").reverse.join(".")
+           else a end
+      next if ip == "127.0.0.11"
+      puts "#{proto.sub(/6\z/, "")} #{ip}:#{p.to_i(16)}"' | sort -u
+}
 stage_ingest() {
+  need_work; render_signoz
+  own chnv-kafka || die "測試 Kafka（chnv-kafka）不存在（先跑 up）"
   local img; img=$(collector_img)
-  log "otel collector（${img}，chart ${SZ_CHART_VER} 預設 pipeline，帳號 signoz）"
+  local gw_img; gw_img=$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0]).dig("image", "collector")' "$REPO/otel-gateway-chart/values.yaml")
+
+  log "producer（${gw_img}：otel-gateway-chart 的 kafka exporter 設定原樣，brokers 換成 ${KAFKA_HOST}:${KAFKA_PORT}）"
+  rm_test chnv-producer
+  mkdir -p "$CHNV_DIR/producer"
+  helm template gw "$REPO/otel-gateway-chart" -n sre-signoz --set "kafka.brokers={${KAFKA_HOST}:${KAFKA_PORT}}" | ruby -ryaml -e '
+    cm = YAML.load_stream(STDIN.read).compact.find { |d| d["kind"] == "ConfigMap" && d["metadata"]["name"] == "otel-gateway-config" } or abort "找不到 gateway ConfigMap"
+    ex = YAML.load(cm["data"]["config.yaml"])["exporters"].select { |k, _| k.start_with?("kafka/") }
+    abort "gateway 沒有 kafka/traces|logs|metrics exporter" unless %w[traces logs metrics].all? { |s| ex.key?("kafka/#{s}") }
+    cfg = { "receivers" => { "otlp" => { "protocols" => { "http" => { "endpoint" => "0.0.0.0:4318" } } } },
+            "exporters" => ex, "extensions" => { "health_check" => { "endpoint" => "0.0.0.0:13133" } },
+            "service" => { "extensions" => ["health_check"],
+                           "pipelines" => %w[traces logs metrics].to_h { |s| [s, { "receivers" => ["otlp"], "exporters" => ["kafka/#{s}"] }] } } }
+    File.write(ARGV[0], YAML.dump(cfg))' "$CHNV_DIR/producer/config.yaml" || die "產生 producer 設定失敗"
+  docker run -d --name chnv-producer --network "$CHNV_NET" --ip "$IP_PRODUCER" "${LBL[@]}" -p 127.0.0.1:14318:4318 \
+    -v "$CHNV_DIR/producer:/conf:ro" "$gw_img" --config=/conf/config.yaml >/dev/null
+  wait_for 60 "producer OTLP/HTTP" curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:14318/v1/traces
+
+  log "otel collector（${img}，signoz-values.yaml 的 render：只收 Kafka、帳號 signoz）"
   rm_test chnv-collector
-  local ef; ef=$(envfile collector CLICKHOUSE_HOST="${CH_HOSTS[0]}" CLICKHOUSE_PORT=9000 CLICKHOUSE_CLUSTER=cluster CLICKHOUSE_USER=signoz \
-    "CLICKHOUSE_PASSWORD=$(pw_of signoz)" CLICKHOUSE_SECURE=false CLICKHOUSE_VERIFY=false CLICKHOUSE_DATABASE=signoz_metrics \
-    CLICKHOUSE_TRACE_DATABASE=signoz_traces CLICKHOUSE_LOG_DATABASE=signoz_logs CLICKHOUSE_METER_DATABASE=signoz_meter \
-    K8S_NODE_NAME=local K8S_POD_IP=$IP_COLLECTOR K8S_HOST_IP=127.0.0.1 K8S_POD_NAME=chnv-collector K8S_POD_UID=0 K8S_NAMESPACE=sre-signoz \
-    LOW_CARDINAL_EXCEPTION_GROUPING=false)
-  docker run -d --name chnv-collector --network "$CHNV_NET" --ip "$IP_COLLECTOR" "${LBL[@]}" --env-file "$ef" \
-    -p 127.0.0.1:14318:4318 -v "$CACHE/collector-config.yaml:/conf/otel-collector-config.yaml:ro" \
-    "$img" --config=/conf/otel-collector-config.yaml >/dev/null
-  wait_for 60 "collector OTLP/HTTP" curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:14318/v1/traces
-  local cq="SELECT (SELECT count() FROM signoz_traces.signoz_index_v3), (SELECT count() FROM signoz_logs.logs_v2), (SELECT count() FROM signoz_metrics.samples_v4)"
+  local -a fields=(field.spec.nodeName=local "field.status.podIP=$IP_COLLECTOR" field.status.hostIP=127.0.0.1
+                   field.metadata.name=chnv-collector field.metadata.uid=0 field.metadata.namespace=sre-signoz)
+  local c args i
+  local -a inits=(); while IFS= read -r c; do inits+=("$c"); done < <(ruby -ryaml -e 'd = YAML.load_stream(File.read(ARGV[0])).compact.find { |x| x["kind"] == "Deployment" && x["metadata"]["name"] == "signoz-otel-collector" } or abort
+    d["spec"]["template"]["spec"]["initContainers"].to_a.each { |c| puts c["name"] }' "$CACHE/signoz-render.yaml")
+  for c in ${inits[@]+"${inits[@]}"}; do   # init container（migrate sync check：migration 沒跑完 collector 不起）
+    args=$(render_env Deployment signoz-otel-collector "$c" "collector-$c" "${fields[@]}")
+    split_argv "$args"
+    echo "  -- init ${c}：${RR_EP[*]:-} ${RR_ARGV[*]:-}"
+    docker run --rm --network "$CHNV_NET" "${LBL[@]}" --env-file "$CHNV_DIR/env/collector-$c" ${RR_EP[@]+"${RR_EP[@]}"} "$img" ${RR_ARGV[@]+"${RR_ARGV[@]}"} > "$CHNV_DIR/collector-init-$c.log" 2>&1 \
+      || { tail -20 "$CHNV_DIR/collector-init-$c.log"; die "collector init ${c} 失敗"; }
+  done
+  args=$(render_env Deployment signoz-otel-collector collector collector "${fields[@]}")
+  split_argv "$args"; local -a cep=(${RR_EP[@]+"${RR_EP[@]}"}) cav=(${RR_ARGV[@]+"${RR_ARGV[@]}"})
+  echo "  -- collector：${cep[*]:-} ${cav[*]:-}"
+  docker run -d --name chnv-collector --network "$CHNV_NET" --ip "$IP_COLLECTOR" "${LBL[@]}" --env-file "$CHNV_DIR/env/collector" \
+    -v "$CACHE/collector-conf:/conf:ro" ${cep[@]+"${cep[@]}"} "$img" ${cav[@]+"${cav[@]}"} >/dev/null
+  wait_for 60 "collector health_check" docker run --rm --network "$CHNV_NET" "${LBL[@]}" --entrypoint bash "$CH_IMG" -c "exec 3<>/dev/tcp/${IP_COLLECTOR}/13133"
+  local lp bad_ports; lp=$(listen_ports chnv-collector)
+  bad_ports=$(grep -vE '^tcp (0\.0\.0\.0|::):(8888|13133)$|^tcp (127\.0\.0\.1|::1):(55679|1777)$' <<<"$lp" || true)
+  [[ -n $lp ]] || die "讀不到 collector 的 socket 清單"
+  [[ -z $bad_ports ]] && echo "  ✅ collector 只聽 8888／13133（zpages、pprof 只在 localhost）：$(tr '\n' ' ' <<<"$lp")" \
+    || die "collector 開了預期外的埠：$(tr '\n' ' ' <<<"$bad_ports")（全部：$(tr '\n' ' ' <<<"$lp")）"
+
+  # metrics 只看 otlp-sample.rb 送的 chnv_inflight：traces pipeline 的 spanmetrics 也會寫 samples_v4，看全表會在 metrics topic 沒被消費時誤判成功
+  local cq="SELECT (SELECT count() FROM signoz_traces.signoz_index_v3), (SELECT count() FROM signoz_logs.logs_v2), (SELECT count() FROM signoz_metrics.samples_v4 WHERE metric_name = 'chnv_inflight')"
   local -a before=() after=() b a
   for i in 0 1; do before[$i]=$(chq "${CH_PODS[$i]}" "$cq"); done
-  ruby "$HERE/otlp-sample.rb" http://127.0.0.1:14318 || die "送 OTLP 失敗"
-  # OTLP 回 200 只代表 collector 收下；要等三種信號在「兩個 replica」都真的變多（batch 約 10 秒＋Distributed 轉送）
+  ruby "$HERE/otlp-sample.rb" http://127.0.0.1:14318 || die "送 OTLP 給 producer 失敗"
+  # OTLP 回 200 只代表 producer 收下；要等三種信號經 Kafka、collector 在「兩個 replica」都真的變多（consumer group 加入約數秒＋batch＋Distributed 轉送）
   local ok=0 k bad
-  for ((k = 0; k < 90; k++)); do
+  for ((k = 0; k < 120; k++)); do
     bad=0
     for i in 0 1; do
       after[$i]=$(chq "${CH_PODS[$i]}" "$cq")
@@ -309,30 +416,55 @@ stage_ingest() {
     ((bad)) || { ok=1; break; }
     sleep 1
   done
-  for i in 0 1; do echo "  ${CH_PODS[$i]}（spans logs samples）：$(tr '\t' ' ' <<<"${before[$i]}") → $(tr '\t' ' ' <<<"${after[$i]}")"; done
-  docker logs chnv-collector 2>&1 | grep -iE '"level":"(error|warn)"|\terror\t|\twarn\t' | head -10 || true
-  ((ok)) || die "90 秒內 traces／logs／metrics 沒有全部寫進兩個 replica"
+  for i in 0 1; do echo "  ${CH_PODS[$i]}（spans logs chnv_inflight）：$(tr '\t' ' ' <<<"${before[$i]}") → $(tr '\t' ' ' <<<"${after[$i]}")"; done
+  echo "  consumer groups：$(docker exec chnv-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server "127.0.0.1:${KAFKA_PORT}" --describe --all-groups 2>/dev/null | awk 'NR>1 && $2 ~ /^signoz-/ {lag[$1] += $6} END {for (g in lag) printf "%s lag=%s ", g, lag[g]}')"
+  docker logs chnv-producer 2>&1 | grep -iE '"level":"(error|warn)"|\terror\t|\twarn\t' | head -5 || true
+  docker logs chnv-collector 2>&1 | grep -iE '"level":"(error|warn)"|\terror\t|\twarn\t' | grep -v 'TENANT_ID\|zPages span processor' | head -10 || true
+  # OpAMP：最後生效的 --manager-config 必須是空值（flag 後者覆蓋前者），且 collector log 拿得到、裡面沒有 OpAMP 連線紀錄
+  local mc="" x; for x in ${cav[@]+"${cav[@]}"}; do [[ $x == --manager-config=* ]] && mc=${x#--manager-config=}; done
+  [[ -z $mc ]] || { echo "  ❌ collector 最後生效的 --manager-config＝${mc}（應為空）"; ok=0; }
+  docker logs chnv-collector > "$CHNV_DIR/collector.log" 2>&1 || die "讀不到 collector 的 log"
+  [[ -s $CHNV_DIR/collector.log ]] || die "collector 的 log 是空的，無法判斷 OpAMP"
+  # signoz-otel-collector v0.166 service/service.go：manager config 為空 → opamp.NewSimpleClient（只在本機跑 collector、不連任何 server，
+  # log「Starting simple client」）；不為空 → NewServerClient（component opamp-server-client，連 SigNoz :4320）。
+  if grep -E 'opamp-server-client|Connected to the server|Failed to connect to the server|:4320' "$CHNV_DIR/collector.log" > "$CHNV_DIR/collector-opamp.log"; then
+    echo "  ❌ collector 啟動了 OpAMP server client（應該已關閉）："; head -3 "$CHNV_DIR/collector-opamp.log"; ok=0
+  elif ! grep -q '"msg":"Starting simple client"' "$CHNV_DIR/collector.log"; then
+    echo "  ❌ collector log 找不到「Starting simple client」，無法確認 OpAMP 關閉"; ok=0
+  elif [[ -z $mc ]]; then echo "  ✅ collector 沒有啟動 OpAMP（最後生效的 --manager-config 為空 → simple client，不連 :4320）"; fi
+  ((ok)) || die "120 秒內 traces／logs／metrics 沒有全部經 Kafka 寫進兩個 replica，或 OpAMP 檢查沒過（見上）"
 }
 
 # ---------------------------------------------------------------- signoz：query-service 以只讀 signoz_query 連線
 stage_signoz() {
+  need_work; render_signoz
   local img; img=$(signoz_img)
   log "SigNoz（${img}，ClickHouse 帳號 signoz_query、SQLite）"
-  need_work; rm_test signoz-0
+  rm_test signoz-0
+  local smoke_rc=0
   rm -f "$CHNV_DIR/signoz-admin.json"   # 新容器＝新的 SQLite，舊的測試帳號不存在
-  local ef; ef=$(envfile signoz SIGNOZ_TELEMETRYSTORE_PROVIDER=clickhouse \
-    "SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN=tcp://signoz_query:$(pw_of signoz_query)@${CH_HOSTS[0]}:9000" \
-    SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_CLUSTER=cluster SIGNOZ_ALERTMANAGER_PROVIDER=signoz \
-    SIGNOZ_ALERTMANAGER_SIGNOZ_EXTERNAL__URL=http://localhost:8080 SIGNOZ_EMAILING_ENABLED=false \
-    SIGNOZ_PROMETHEUS_ACTIVE__QUERY__TRACKER_ENABLED=false \
-    "SIGNOZ_TOKENIZER_JWT_SECRET=$(randpw)")
+  local args i; args=$(render_env StatefulSet signoz signoz signoz)
+  split_argv "$args"
+  # 帳號隔離：UI 容器只能拿到只讀 signoz_query 的密碼；signoz（DDL）的密碼不能出現在任何一個 env 值裡
+  # （密碼由 ruby 自己讀 Secret 檔比對，不經指令列）
+  ruby -rjson -rbase64 -e '
+    pw = ->(n) { Base64.decode64(JSON.parse(File.read(File.join(ARGV[1], "clickhouse-#{n}.json")))["data"]["password"]) }
+    env = File.readlines(ARGV[0], chomp: true).to_h { |l| l.split("=", 2) }
+    abort "  ❌ UI 容器的 CLICKHOUSE_USER＝#{env["CLICKHOUSE_USER"]}（應為 signoz_query）" unless env["CLICKHOUSE_USER"] == "signoz_query"
+    abort "  ❌ UI 容器的 CLICKHOUSE_PASSWORD 不是 signoz_query 的密碼" unless env["CLICKHOUSE_PASSWORD"] == pw.("signoz-query")
+    bad = env.select { |_, v| v.include?(pw.("signoz")) }.keys
+    abort "  ❌ UI 容器的 env 出現 signoz（DDL）帳號的密碼：#{bad.join(",")}" unless bad.empty?
+    puts "  ✅ UI 容器的 ClickHouse 帳號是 signoz_query（DSN 由它組成），env 裡沒有 signoz（DDL）帳號的密碼"' \
+    "$CHNV_DIR/env/signoz" "$CHNV_DIR/secrets" || die "UI 容器的帳號隔離不符"
   # docker 沒有 k8s 的「-c signoz」：容器名稱 signoz-0，stub 只接受 -c signoz
-  docker run -d --name signoz-0 --hostname signoz-0 --network "$CHNV_NET" --ip "$IP_SIGNOZ" "${LBL[@]}" --env-file "$ef" \
-    -v /var/lib/signoz -p 127.0.0.1:18080:8080 "$img" >/dev/null   # 匿名 volume 當 chart 的 PVC signoz-db（SQLite）
+  docker run -d --name signoz-0 --hostname signoz-0 --network "$CHNV_NET" --ip "$IP_SIGNOZ" "${LBL[@]}" --env-file "$CHNV_DIR/env/signoz" \
+    -v /var/lib/signoz -p 127.0.0.1:18080:8080 ${RR_EP[@]+"${RR_EP[@]}"} "$img" ${RR_ARGV[@]+"${RR_ARGV[@]}"} >/dev/null   # 匿名 volume 當 chart 的 PVC（SQLite）
   wait_for 120 "SigNoz /api/v1/health" curl -sf http://127.0.0.1:18080/api/v1/health
+  local lp; lp=$(listen_ports signoz-0)
+  grep -qE ':6060$' <<<"$lp" && { echo "  ❌ pprof（6060）還在聽：$(tr '\n' ' ' <<<"$lp")"; smoke_rc=1; } || echo "  ✅ pprof 沒開（LISTEN：$(tr '\n' ' ' <<<"$lp")）"
   # dashboard 不進 git（.gitignore）：有 CHNV_DASHBOARD 或本機有預設那份才測面板 SQL，沒有就明說跳過
   #   CHNV_DASHBOARD 可給多個檔案（冒號分隔），v1 匯出檔或 v2（/api/v2/dashboards/<id> 原樣）都可
-  local smoke_rc=0 dash; local -a dargs=()
+  local dash; local -a dargs=()
   if [[ -n ${CHNV_DASHBOARD:-} ]]; then
     IFS=: read -r -a dargs <<<"$CHNV_DASHBOARD"
     for dash in "${dargs[@]}"; do [[ -f $dash ]] || die "CHNV_DASHBOARD 裡的 ${dash} 不存在"; done
