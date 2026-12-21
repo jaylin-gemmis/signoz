@@ -17,9 +17,18 @@ resources:
     memory: 2Gi
 
 # IRSA ServiceAccount
+# create: false＝用別人（SRE）已建好的 SA，chart 不建、也不改它（新 cluster：sre-signoz/signoz-geoip-reader）；
+#   此時 irsaRoleArn 不用填（role 綁在 SRE 建的 SA 上）。
 serviceAccount:
+  create: true
   name: signoz-s3-reader
   irsaRoleArn: arn:aws:iam::186048966175:role/signoz-irsa-role
+
+# 額外的 pod label（app: otel-gateway 固定會有，selector 只用它）、排程限制。預設空＝跟舊 cluster 的 plain 版相同。
+# 新 cluster 的 SRE 規則（NetworkPolicy／ValidatingAdmissionPolicy）靠這三項，值在 sre-internal-eks/otel-gateway-values.yaml。
+podLabels: {}
+nodeSelector: {}
+tolerations: []
 
 # GeoIP S3
 geoip:

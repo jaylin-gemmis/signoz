@@ -18,11 +18,23 @@ spec:
     metadata:
       labels:
         app: otel-gateway
+        {{- /* app 是 selector 用的固定 label，podLabels 不能覆寫它 */}}
+        {{- with omit .Values.podLabels "app" }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
         # configmap 內容一改，pod template 就跟著變、自動滾動更新（plain 版要手動 rollout restart）
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       initContainers:
         - name: download-geoip
           image: {{ .Values.image.awsCli }}

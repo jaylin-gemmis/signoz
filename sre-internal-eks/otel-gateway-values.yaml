@@ -1,0 +1,43 @@
+# 新 cluster（sre-internal-eks）的 otel-gateway：helm release otel-gateway、namespace sre-signoz、chart ./otel-gateway-chart。
+# 部署一律用 scripts/otel-gateway-deploy.sh（KCTX=<context> 先檢查＋看差異，確認後加 CONFIRM=yes）；不要直接下 helm upgrade。
+# 只寫跟 chart 預設（舊 cluster）不同的地方；collector 設定（允許名單、GeoIP、防偽造、未來時間戳）沿用 chart，兩個 cluster 一致。
+
+# SRE 已建好 SA signoz-geoip-reader（IRSA → sre-internal-eks-signoz-geoip-reader，只能讀 geoip bucket），chart 不另建。
+# 舊 chart 預設會建 signoz-s3-reader——新 cluster 的同名 SA 是 SRE 給 ClickHouse 冷層用的，建了會衝突。
+serviceAccount:
+  create: false
+  name: signoz-geoip-reader
+
+# SRE 規則（2026-12-18 讀過）：
+#   ValidatingAdmissionPolicy：sre-signoz 的 pod 要 nodeSelector project=sre-signoz-clickhouse + workload=signoz；
+#     用 signoz-geoip-reader 的 pod 要帶 geoip-access=reader。
+#   NetworkPolicy：workload=signoz → Kafka 9093；geoip-access=reader → S3／STS 443（init container 下載 mmdb）。
+#   toleration dedicated=signoz：m6a 三台的 taint（不寫 effect＝NoSchedule、NoExecute 都容忍）。
+#   kafka-access=enabled：給 SRE 之後把 Kafka 放行收窄到真正需要的 pod（SigNoz collector 也帶）。
+podLabels:
+  project: sre-signoz-clickhouse
+  workload: signoz
+  geoip-access: reader
+  kafka-access: enabled
+nodeSelector:
+  project: sre-signoz-clickhouse
+  workload: signoz
+tolerations:
+  - key: dedicated
+    operator: Equal
+    value: signoz
+
+# SRE 建的 geoip bucket（唯讀）。mmdb 要先放上去，否則 init container 失敗、pod 起不來。
+geoip:
+  s3Path: s3://sre-signoz-geoip-327006267595-ap-southeast-1/geoip/GeoLite2-City.mmdb
+
+# 新 cluster 的 Kafka（ns kafka 自架、PLAINTEXT 無認證）；topic 與 SigNoz collector 消費的相同（使用者在 kafka-ui 建好）。
+kafka:
+  brokers:
+    - kafka-bootstrap.kafka.svc.cluster.local:9093
+
+# Internal NLB 先不建：切流量前才開。開之前要 SRE 提供／開好：
+#   NLB 放的子網（新 VPC 的 private subnet）、sourceRanges（HAProxy 所在網段、PlatformApi-Prod 10.139.0.0/16）、
+#   NetworkPolicy 放行 NLB → gateway 4318。在那之前用 port-forward 測。
+internalLoadBalancer:
+  enabled: false

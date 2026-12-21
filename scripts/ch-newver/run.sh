@@ -18,7 +18,7 @@
 #   Kafka 是單機 apache/kafka（KRaft、PLAINTEXT、RF 1），topic 名稱／partition／max.message.bytes 同 kafka-ui 建的。
 #
 # 用法（在 repo 任何位置）：
-#   bash scripts/ch-newver/run.sh all       prepare → up → migrate → init-mv → ingest → signoz → verify → bi
+#   bash scripts/ch-newver/run.sh all       prepare → up → migrate → init-mv → ingest → gateway → signoz → verify → bi
 #   bash scripts/ch-newver/run.sh <stage>   單跑一段（up 之後的各段可重跑）
 #   bash scripts/ch-newver/run.sh down      刪掉所有測試容器與網路（快取保留在 $CHNV_CACHE）
 # 需要：docker、go、helm、ruby、curl、rsync。第一次會下載 operator 原始碼與兩個 chart（放 ~/.cache/ch-newver）。
@@ -435,6 +435,79 @@ stage_ingest() {
   ((ok)) || die "120 秒內 traces／logs／metrics 沒有全部經 Kafka 寫進兩個 replica，或 OpAMP 檢查沒過（見上）"
 }
 
+# ---------------------------------------------------------------- gateway：新 cluster 的 otel-gateway → Kafka → collector → ClickHouse
+# 用 sre-internal-eks/otel-gateway-values.yaml 的 render（ConfigMap 的 collector 設定、Deployment 的 image／args）原樣跑，
+# mmdb 用本機 GeoLite2（線上由 init container 從 S3 下載到同一路徑）。驗證允許名單、未來時間戳、client.address 防偽造、GeoIP。
+GW_VALUES=$REPO/sre-internal-eks/otel-gateway-values.yaml
+GEOIP_MMDB=${GEOIP_MMDB:-$HOME/Desktop/GeoLite2/GeoLite2-City.mmdb}   # 相對路徑在 stage 裡轉成絕對（docker -v 會把不含 / 的當成 named volume）
+IP_GATEWAY=10.12.250.43
+stage_gateway() {
+  need_work
+  own chnv-kafka || die "測試 Kafka（chnv-kafka）不存在（先跑 up）"
+  own chnv-collector || die "collector（chnv-collector）沒在跑（先跑 ingest）"
+  [[ -f $GEOIP_MMDB ]] || die "找不到 GeoLite2 mmdb：${GEOIP_MMDB}（用 GEOIP_MMDB=<檔> 指定）"
+  local mmdb; mmdb="$(cd "$(dirname "$GEOIP_MMDB")" && pwd)/$(basename "$GEOIP_MMDB")"
+  local d=$CHNV_DIR/gateway; rm -rf "$d"; mkdir -p "$d"
+  helm template otel-gateway "$REPO/otel-gateway-chart" -n sre-signoz -f "$GW_VALUES" > "$d/render.yaml" || die "gateway render 失敗"
+  local -a run=(); local x
+  ruby -ryaml -e '
+    docs = YAML.load_stream(File.read(ARGV[0])).compact
+    cm = docs.find { |z| z["kind"] == "ConfigMap" && z["metadata"]["name"] == "otel-gateway-config" } or abort "render 沒有 gateway ConfigMap"
+    dep = docs.find { |z| z["kind"] == "Deployment" && z["metadata"]["name"] == "otel-gateway" } or abort "render 沒有 gateway Deployment"
+    c = dep["spec"]["template"]["spec"]["containers"].find { |z| z["name"] == "collector" } or abort "沒有 collector container"
+    abort "gateway 的 mmdb 路徑不是 /geoip/GeoLite2-City.mmdb" unless cm["data"]["config.yaml"].include?("database_path: /geoip/GeoLite2-City.mmdb")
+    File.write(File.join(ARGV[1], "config.yaml"), cm["data"]["config.yaml"])
+    puts c["image"]; c["args"].each { |a| puts a }' "$d/render.yaml" "$d" > "$d/run.txt" || die "解析 gateway render 失敗"
+  while IFS= read -r x; do run+=("$x"); done < "$d/run.txt"
+  ((${#run[@]} >= 2)) || die "解析 gateway render 失敗（沒有 image／args）"
+  log "otel-gateway（${run[0]}：otel-gateway-values.yaml 的 render，Kafka $(grep -m1 -A1 'brokers:' "$d/config.yaml" | tail -1 | sed 's/^[ -]*//')）"
+  rm_test chnv-gateway
+  docker run -d --name chnv-gateway --network "$CHNV_NET" --ip "$IP_GATEWAY" "${LBL[@]}" -p 127.0.0.1:24318:4318 \
+    -v "$d:/conf:ro" -v "$mmdb:/geoip/GeoLite2-City.mmdb:ro" "${run[0]}" "${run[@]:1}" >/dev/null
+  wait_for 60 "gateway OTLP/HTTP" curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:24318/v1/traces
+
+  local id; id="g$(date +%s)"
+  ruby "$HERE/gateway-probe.rb" http://127.0.0.1:24318 "$id" || die "送測試資料給 gateway 失敗"
+  # 要進的四種（ok、nohdr、log、metric）在兩個 replica 都出現後，再多等 10 秒讓同批送出的「不該進」案例也有機會落地，才判定
+  local pos="SELECT (SELECT count() FROM signoz_traces.signoz_index_v3 WHERE name IN ('chnv-gw-${id}-ok', 'chnv-gw-${id}-nohdr')), (SELECT count() FROM signoz_logs.logs_v2 WHERE body = 'chnv-gw-${id}-log'), (SELECT count() FROM signoz_metrics.samples_v4 WHERE metric_name = 'chnv_gw_${id}_ok')"
+  local k i ok=0 r
+  for ((k = 0; k < 120; k++)); do
+    ok=1; for i in 0 1; do r=$(chq "${CH_PODS[$i]}" "$pos"); [[ $r == $'2\t1\t1' ]] || ok=0; done
+    ((ok)) && break; sleep 1
+  done
+  ((ok)) || { docker logs chnv-gateway 2>&1 | tail -20; die "120 秒內「應該進」的案例沒有全部落地（最後一次：$(tr '\t' ' ' <<<"$r")）"; }
+  sleep 10
+  local fail=0 p q v
+  # 每項：說明|SQL|期望值
+  local -a checks=(
+    "ok 的 client.address 取自 CDN header（不是 span 自帶的 1.1.1.1）|SELECT attributes_string['client.address'] FROM signoz_traces.signoz_index_v3 WHERE name = 'chnv-gw-${id}-ok'|8.8.8.8"
+    "ok 的 geo.country_iso_code 由 GeoIP 查出（蓋掉自帶的 XX）|SELECT attributes_string['geo.country_iso_code'] FROM signoz_traces.signoz_index_v3 WHERE name = 'chnv-gw-${id}-ok'|US"
+    # geo.country_name／geo.continent_name 是 geoip 原本就輸出、cleanup-geo 沒刪的（線上同一份設定也有），不算在內；經緯度是數值，在 attributes_number
+    "ok 沒有 cleanup-geo 該刪的 geo 屬性（semconv 名與經緯度等）|SELECT countIf(k IN ('geo.country.iso_code', 'geo.region.iso_code', 'geo.continent.code', 'geo.continent_code', 'geo.location.lat', 'geo.location.lon', 'geo.postal_code', 'geo.timezone')) FROM signoz_traces.signoz_index_v3 ARRAY JOIN arrayConcat(mapKeys(attributes_string), mapKeys(attributes_number)) AS k WHERE name = 'chnv-gw-${id}-ok'|0"
+    "nohdr 自帶的 client.address 被刪掉|SELECT mapContains(attributes_string, 'client.address') FROM signoz_traces.signoz_index_v3 WHERE name = 'chnv-gw-${id}-nohdr'|0"
+    "nohdr 沒有 geo|SELECT mapContains(attributes_string, 'geo.country_iso_code') FROM signoz_traces.signoz_index_v3 WHERE name = 'chnv-gw-${id}-nohdr'|0"
+    "不在允許名單的 service（chnv-probe）被擋|SELECT count() FROM signoz_traces.signoz_index_v3 WHERE name = 'chnv-gw-${id}-blocked'|0"
+    "時間戳 +2h 的 span 被擋|SELECT count() FROM signoz_traces.signoz_index_v3 WHERE name = 'chnv-gw-${id}-future'|0"
+    "log 的 geo.country_iso_code 由 GeoIP 查出|SELECT attributes_string['geo.country_iso_code'] FROM signoz_logs.logs_v2 WHERE body = 'chnv-gw-${id}-log'|US"
+    "不在允許名單的 metric 被擋|SELECT count() FROM signoz_metrics.samples_v4 WHERE metric_name = 'chnv_gw_${id}_blocked'|0"
+  )
+  for i in 0 1; do
+    p=${CH_PODS[$i]}
+    for x in "${checks[@]}"; do
+      IFS='|' read -r v q r <<<"$x"
+      local got; got=$(chq "$p" "$q") || { echo "  ❌ ${p} 查詢失敗：${v}"; fail=1; continue; }
+      if [[ $got == "$r" ]]; then echo "  ✅ ${p} ${v}"; else echo "  ❌ ${p} ${v}：得到「${got}」，應為「${r}」"; fail=1; fi
+    done
+  done
+  docker logs chnv-gateway > "$d/gateway.log" 2>&1 || die "讀不到 gateway 的 log"
+  # batch processor 的 deprecation 提示（0.167 起，舊 cluster 同版本也有）不算：要改 exporter-level batching 另案處理
+  # console 格式：時間\t等級\t…（awk 讀檔失敗會非零 → 判失敗，不會當成沒錯誤）
+  awk -F'\t' '($2 == "error" || $2 == "warn") && $0 !~ /The batch processor is deprecated/' "$d/gateway.log" > "$d/gateway-err.log" || die "分析 gateway log 失敗"
+  if [[ -s $d/gateway-err.log ]]; then echo "  ❌ gateway log 有 error／warn："; head -5 "$d/gateway-err.log" | cut -c1-300; fail=1
+  else echo "  ✅ gateway log 沒有 error／warn"; fi
+  ((fail == 0)) || die "gateway 驗證沒過（見上）"
+}
+
 # ---------------------------------------------------------------- signoz：query-service 以只讀 signoz_query 連線
 stage_signoz() {
   need_work; render_signoz
@@ -595,9 +668,9 @@ stage_down() {
 [[ ${1:-} == prepare || -z ${1:-} ]] || docker_local
 case ${1:-} in
   prepare) stage_prepare;; up) stage_up;; regen) stage_regen;; migrate) stage_migrate;; init-mv) stage_init_mv;;
-  ingest) stage_ingest;; signoz) stage_signoz;; verify) stage_verify;; bi) stage_bi;; down) stage_down;;
+  ingest) stage_ingest;; gateway) stage_gateway;; signoz) stage_signoz;; verify) stage_verify;; bi) stage_bi;; down) stage_down;;
   # 會繼續往下跑的 stage 用獨立程序執行：函式放在 || 左邊時 bash 會關掉它裡面的 set -e
   all) stage_prepare; stage_up; stage_migrate; stage_init_mv; stage_ingest
-       rc=0; for st in signoz verify bi; do bash "$CHNV_RUN" "$st" || rc=1; done; exit $rc;;
+       rc=0; for st in gateway signoz verify bi; do bash "$CHNV_RUN" "$st" || rc=1; done; exit $rc;;
   *) sed -n 2,22p "$0"; exit 2;;
 esac
