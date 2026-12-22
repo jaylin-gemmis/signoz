@@ -18,7 +18,7 @@
 #   Kafka 是單機 apache/kafka（KRaft、PLAINTEXT、RF 1），topic 名稱／partition／max.message.bytes 同 kafka-ui 建的。
 #
 # 用法（在 repo 任何位置）：
-#   bash scripts/ch-newver/run.sh all       prepare → up → migrate → init-mv → ingest → gateway → signoz → verify → bi
+#   bash scripts/ch-newver/run.sh all       prepare → up → migrate → init-mv → ingest → gateway → signoz → verify → bi → bimodes
 #   bash scripts/ch-newver/run.sh <stage>   單跑一段（up 之後的各段可重跑）
 #   bash scripts/ch-newver/run.sh down      刪掉所有測試容器與網路（快取保留在 $CHNV_CACHE）
 # 需要：docker、go、helm、ruby、curl、rsync。第一次會下載 operator 原始碼與兩個 chart（放 ~/.cache/ch-newver）。
@@ -654,6 +654,166 @@ stage_bi() {
   return $bad
 }
 
+# ---------------------------------------------------------------- bimodes：新 cluster values 的 export.sh 四種模式（export／partial／finalize／probe）
+# 照 sre-internal-eks/bi-export-values.yaml 的 render 原樣執行（env、帳號 bi_export、CH Service 名稱都取自 render），
+# 只把 S3_BASE_URL 換成本機 SeaweedFS（同一個主機名、path-style、每個案例一個前綴）。
+# 切換日的流程：舊版（25.12，舊 cluster 的版本）匯 00–13 的 partial、新版（26.8）匯 13–23，兩邊寫到同一個前綴（＝線上 aws s3 sync 過來），
+# 再由新版 finalize 寫 _SUCCESS。
+BI_VALUES=$REPO/sre-internal-eks/bi-export-values.yaml
+IP_BI=10.12.250.44 IP_BI_OLD=10.12.250.45 IP_BI_OLDCLI=10.12.250.46   # 新版匯出容器／舊版 ClickHouse／舊版匯出容器
+stage_bimodes() {
+  need_work
+  own chnv-s3 || die "測試 S3（chnv-s3）不存在（先跑 up）"
+  local d=$CHNV_DIR/bimodes; rm -rf "$d"; mkdir -p "$d"
+  helm template bi-export "$REPO/bi-export-chart" -n sre-signoz -f "$BI_VALUES" > "$d/render.yaml" || die "bi-export render 失敗"
+  local img
+  img=$(ruby -ryaml -e '
+    docs = YAML.load_stream(File.read(ARGV[0])).compact
+    cm = docs.find { |z| z["kind"] == "ConfigMap" && z["metadata"]["name"] == "bi-traces-export-script" } or abort "render 沒有 script ConfigMap"
+    cj = docs.find { |z| z["kind"] == "CronJob" } or abort "render 沒有 CronJob"
+    c = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+    File.write(File.join(ARGV[1], "export.sh"), cm["data"]["export.sh"])
+    env = c["env"].reject { |e| e["valueFrom"] }.map { |e| "#{e["name"]}=#{e["value"]}" }
+    abort "render 的密碼不是取自 Secret" unless c["env"].any? { |e| e["name"] == "CLICKHOUSE_PASSWORD" && e.dig("valueFrom", "secretKeyRef", "name") }
+    File.write(File.join(ARGV[1], "env.base"), env.join("\n") + "\n")
+    puts c["image"]' "$d/render.yaml" "$d") || die "解析 bi-export render 失敗"
+  [[ $img == "$CH_IMG" ]] || die "bi-export 的 image（${img}）跟 CHI（${CH_IMG}）不同"
+  local pwenv; pwenv=$(envfile bi-export "CLICKHOUSE_PASSWORD=$(pw_of bi_export)")
+  local run_id; run_id="bm$(date +%s)"
+  local s3root="http://${BI_S3_HOST}:8333/signozformat-data/chnv-${run_id}"
+  # 測試日期：台北的前天（在 27 天內、不是今天）；另一個完全沒資料的日期給「整小時 0 列」用
+  local D D0; D=$(chq "${CH_PODS[0]}" "SELECT toString(toDate(now(), 'Asia/Taipei') - 2)"); D0=$(chq "${CH_PODS[0]}" "SELECT toString(toDate(now(), 'Asia/Taipei') - 20)")
+  log "BI 匯出模式：D=${D}（每小時補 3 筆合成 span）、image ${img}、S3 前綴 chnv-${run_id}"
+  # 合成資料：從現有的一筆 span 複製，改 timestamp／ts_bucket_start／name；另補一筆「現在」的讓 ingest 新鮮度檢查過
+  local cols; cols=$(chq "${CH_PODS[0]}" "SELECT name FROM system.columns WHERE database = 'signoz_traces' AND table = 'signoz_index_v3' AND default_kind NOT IN ('MATERIALIZED', 'ALIAS') ORDER BY position FORMAT TSVRaw")
+  mk_ins() {  # mk_ins <筆數> <timestamp 運算式（可用 n.number）>：印出 INSERT
+    ruby -e '
+      cols = STDIN.read.split("\n"); abort "讀不到欄位" if cols.empty?
+      t = ARGV[1]; sel = cols.map { |c| q = "`#{c}`"
+        case c when "timestamp" then "#{t} AS #{q}" when "ts_bucket_start" then "toUInt64(intDiv(toUnixTimestamp(#{t}), 1800) * 1800) AS #{q}"
+               when "name" then "\x27chnv-bimodes\x27 AS #{q}" else "s.#{q} AS #{q}" end }
+      puts "INSERT INTO signoz_traces.signoz_index_v3 (#{cols.map { |c| "`#{c}`" }.join(", ")}) SELECT #{sel.join(", ")} FROM (SELECT * FROM signoz_traces.signoz_index_v3 LIMIT 1) AS s CROSS JOIN numbers(#{ARGV[0]}) AS n"' "$1" "$2" <<< "$cols"
+  }
+  local ins
+  ins=$(mk_ins 72 "toDateTime64(toDateTime('${D} 00:00:00', 'Asia/Taipei') + n.number * 1200 + 7, 9)") || die "組 INSERT 失敗"
+  chq "${CH_PODS[0]}" "$ins" || die "寫入 ${D} 的合成 span 失敗"
+  ins=$(mk_ins 1 "now64(9) - INTERVAL 5 SECOND") || die "組 INSERT 失敗"
+  chq "${CH_PODS[0]}" "$ins" || die "寫入「現在」的合成 span 失敗"
+  local cnt_day="SELECT count() FROM signoz_traces.signoz_index_v3 WHERE timestamp >= toDateTime64(toDateTime('${D} 00:00:00', 'Asia/Taipei'), 9) AND timestamp < toDateTime64(toDateTime('${D} 00:00:00', 'Asia/Taipei') + INTERVAL 1 DAY, 9)"
+  local exp_total r k
+  exp_total=$(chq "${CH_PODS[0]}" "$cnt_day")
+  for ((k = 0; k < 30; k++)); do r=$(chq "${CH_PODS[1]}" "$cnt_day"); [[ $r == "$exp_total" ]] && break; sleep 1; done
+  [[ $r == "$exp_total" ]] || die "合成 span 沒有複製到 ${CH_PODS[1]}（${r} vs ${exp_total}）"
+  local h13 h0013 h1323
+  h13=$(chq "${CH_PODS[0]}" "${cnt_day/AND timestamp </AND toHour(timestamp, 'Asia/Taipei') = 13 AND timestamp <}")
+  h0013=$(chq "${CH_PODS[0]}" "${cnt_day/AND timestamp </AND toHour(timestamp, 'Asia/Taipei') <= 13 AND timestamp <}")
+  h1323=$(chq "${CH_PODS[0]}" "${cnt_day/AND timestamp </AND toHour(timestamp, 'Asia/Taipei') >= 13 AND timestamp <}")
+  [[ $(chq "${CH_PODS[0]}" "${cnt_day//${D}/${D0}}") == 0 ]] || die "${D0} 應該沒有資料（拿來測整小時 0 列）"
+
+  # run_bi <案例> <image> <IP> <S3 前綴> [KEY=VALUE…]：照 render 的 env 執行 export.sh，log 存 $d/<案例>.log，回傳結束碼
+  run_bi() {
+    local c=$1 im=$2 ip=$3 base=$4; shift 4
+    local -a ev=(); local x; for x in "$@"; do ev+=(-e "$x"); done
+    docker run --rm --network "$CHNV_NET" --ip "$ip" "${LBL[@]}" --env-file "$d/env.base" --env-file "$pwenv" -e "S3_BASE_URL=${base}" "${ev[@]}" \
+      -v "$d/export.sh:/scripts/export.sh:ro" "$im" bash /scripts/export.sh > "$d/$c.log" 2>&1
+  }
+  local fail=0
+  ok() { echo "  ✅ $*"; }
+  bad() { echo "  ❌ $*"; fail=1; }
+  expect_rc() {  # expect_rc <說明> <期望結束碼> <案例> <其餘同 run_bi>：結束碼與期望相同才算過
+    local desc=$1 want=$2 c=$3 rc=0; shift 3
+    run_bi "$c" "$@" || rc=$?
+    if [[ $rc == "$want" ]]; then ok "${desc}（結束碼 ${rc}）"; else bad "${desc}：結束碼 ${rc}，應為 ${want}"; tail -5 "$d/$c.log" | sed 's/^/      /'; fi
+    return 0
+  }
+  mani() {  # mani <S3 檔 URL> [多一欄 part]：以 bi_export 讀 manifest → total_rows<TAB>小時數
+    local st="export_date String, timezone String, total_rows UInt64, hour_rows Map(String, UInt64), exported_at String${2:+, part String}"
+    as_user bi_export "${CH_PODS[0]}" "SELECT total_rows, length(hour_rows) FROM s3('$1', 'JSONEachRow', '${st}') SETTINGS use_hive_partitioning = 0"
+  }
+  nfiles() { as_user bi_export "${CH_PODS[0]}" "SELECT count() FROM s3('$1', 'One') SETTINGS use_hive_partitioning = 0"; }
+  local B
+
+  expect_rc "probe：寫入／讀回／列目錄／讀 signoz_index_v3" 0 probe "$img" "$IP_BI" "${s3root}/probe/traces" MODE=probe
+  grep -q 'probe 通過' "$d/probe.log" || bad "probe 的 log 沒有「probe 通過」"
+
+  B="${s3root}/normal/traces"
+  expect_rc "export（平常的 CronJob 路徑）匯一整天" 0 normal "$img" "$IP_BI" "$B" "EXPORT_DATE=${D}"
+  r=$(mani "${B}/dt=${D}/_SUCCESS"); [[ $r == "${exp_total}"$'\t'24 ]] && ok "export 的 _SUCCESS：${exp_total} 列、24 小時" || bad "export 的 _SUCCESS：「${r}」，應為 ${exp_total} 列、24 小時"
+  r=$(nfiles "${B}/dt=${D}/hour=*/data.parquet"); [[ $r == 24 ]] && ok "export 寫了 24 個 data.parquet" || bad "export 的 data.parquet 個數：${r}"
+
+  log "切換日流程：舊版 ${OLD_CH_IMG} partial 00–13（label old）＋新版 partial 13–23（label new）→ 新版 finalize"
+  # 舊版 ClickHouse：單機、同結構的 signoz_index_v3、同一份 D 的資料；帳號用環境變數建（舊 cluster 也是 bi_export＋密碼）
+  rm_test chnv-bi-old25
+  docker run -d --name chnv-bi-old25 --network "$CHNV_NET" --ip "$IP_BI_OLD" "${LBL[@]}" --env-file "$pwenv" -e CLICKHOUSE_USER=bi_export \
+    -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0 "$OLD_CH_IMG" >/dev/null
+  wait_for 60 "舊版 ClickHouse" docker exec chnv-bi-old25 clickhouse-client --user bi_export --password "$(pw_of bi_export)" -q "SELECT 1"
+  chq "${CH_PODS[0]}" "SHOW CREATE TABLE signoz_traces.signoz_index_v3 FORMAT TSVRaw" > "$d/create.sql"
+  ruby -e 's = File.read(ARGV[0]); s.sub!(/ENGINE = Replicated(\w*)MergeTree\([^)]*\)/, "ENGINE = \\1MergeTree")
+           s.gsub!(/,?\s*storage_policy = \x27[^\x27]*\x27/, ""); s.sub!(/^TTL .*$/, ""); File.write(ARGV[0], s)' "$d/create.sql"
+  local oq=(docker exec -i chnv-bi-old25 clickhouse-client --user bi_export --password "$(pw_of bi_export)")
+  "${oq[@]}" -q "CREATE DATABASE IF NOT EXISTS signoz_traces" || die "舊版建 database 失敗"
+  "${oq[@]}" --enable_json_type 1 --allow_experimental_json_type 1 --multiquery < "$d/create.sql" || die "舊版建不出 signoz_index_v3"
+  chq "${CH_PODS[0]}" "SELECT * FROM signoz_traces.signoz_index_v3 FORMAT Native" | "${oq[@]}" --enable_json_type 1 -q "INSERT INTO signoz_traces.signoz_index_v3 FORMAT Native" \
+    || die "資料匯入舊版失敗"
+  B="${s3root}/cut/traces"
+  expect_rc "舊版 partial 00–13（跳過 ingest 新鮮度）" 0 old-partial "$OLD_CH_IMG" "$IP_BI_OLDCLI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=00-13 PART_LABEL=old SKIP_INGEST_LAG_CHECK=1 CH_HOST=chnv-bi-old25
+  r=$(mani "${B}/dt=${D}/_PARTIAL_old" part); [[ $r == "${h0013}"$'\t'14 ]] && ok "_PARTIAL_old：${h0013} 列、14 小時" || bad "_PARTIAL_old：「${r}」，應為 ${h0013} 列、14 小時"
+  r=$(nfiles "${B}/dt=${D}/_SUCCESS*"); [[ $r == 0 ]] && ok "partial 沒有寫 _SUCCESS" || bad "partial 寫了 _SUCCESS（${r}）"
+  expect_rc "只有舊的一半時 finalize 拒絕（缺 _PARTIAL_new）" 1 fin-half "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new
+  grep -q '缺 _PARTIAL_new' "$d/fin-half.log" || bad "fin-half 的原因不對：$(grep FATAL "$d/fin-half.log")"
+  expect_rc "partial 不能寫進已有 _SUCCESS 的日期（normal 案例已發布）" 2 pub "$img" "$IP_BI" "${s3root}/normal/traces" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=13-23 PART_LABEL=new
+  r=$(nfiles "${s3root}/normal/traces/dt=${D}/hour=*/part-*"); [[ $r == 0 ]] && ok "被拒絕的 partial 沒有寫任何 part 檔" || bad "被拒絕的 partial 寫了 ${r} 個 part 檔"
+  expect_rc "新版 partial 13–23" 0 new-partial "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=13-23 PART_LABEL=new
+  expect_rc "finalize 不給 PART_LABELS" 2 fin-nolabels "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}"
+  expect_rc "finalize 寫 _SUCCESS" 0 fin "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new
+  r=$(mani "${B}/dt=${D}/_SUCCESS"); [[ $r == "$((h0013 + h1323))"$'\t'24 ]] && ok "finalize 的 _SUCCESS：$((h0013 + h1323)) 列（交界 hour=13 兩邊各 ${h13}，此測試兩邊同一份資料所以重複）、24 小時" \
+    || bad "finalize 的 _SUCCESS：「${r}」，應為 $((h0013 + h1323)) 列、24 小時"
+  r=$(nfiles "${B}/dt=${D}/hour=13/*.parquet"); [[ $r == 2 ]] && ok "交界 hour=13 有兩個 part 檔" || bad "hour=13 的檔數：${r}"
+  # 殘留檔：hour=05 多一個 data.parquet（例如之前整天匯出失敗留下的）→ finalize 要拒絕
+  as_user bi_export "${CH_PODS[0]}" "INSERT INTO FUNCTION s3('${B}/dt=${D}/hour=05/data.parquet', 'Parquet') SELECT number AS n FROM numbers(1) SETTINGS s3_truncate_on_insert = 1" > "$d/stray.out"
+  expect_rc "有殘留檔時 finalize 拒絕" 1 fin-stray "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new
+  grep -q '不在任何 _PARTIAL_ 裡' "$d/fin-stray.log" || bad "fin-stray 的原因不對：$(grep FATAL "$d/fin-stray.log")"
+  # 複製不完整：part 檔的列數跟 _PARTIAL_ 不符
+  B="${s3root}/cut2/traces"
+  run_bi c2-old "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=00-13 PART_LABEL=old || bad "cut2 old partial 失敗"
+  run_bi c2-new "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=14-23 PART_LABEL=new || bad "cut2 new partial 失敗"
+  as_user bi_export "${CH_PODS[0]}" "INSERT INTO FUNCTION s3('${B}/dt=${D}/hour=07/part-old.parquet', 'Parquet') SELECT number AS n FROM numbers(1) SETTINGS s3_truncate_on_insert = 1" > "$d/trunc.out"
+  expect_rc "part 檔列數與 _PARTIAL_ 不符時 finalize 拒絕" 1 fin-trunc "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new
+  grep -q 'hour=07/part-old.parquet 有 1 列' "$d/fin-trunc.log" || bad "fin-trunc 的原因不對：$(grep FATAL "$d/fin-trunc.log")"
+  # 多跑了一次不同 label 的 partial（new2 13–23）：每份自己都對得上，但 BI 會讀到兩份 → 要拒絕
+  B="${s3root}/cut3/traces"
+  run_bi c3-old "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=00-13 PART_LABEL=old || bad "cut3 old partial 失敗"
+  run_bi c3-new "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=13-23 PART_LABEL=new || bad "cut3 new partial 失敗"
+  run_bi c3-new2 "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=13-23 PART_LABEL=new2 || bad "cut3 new2 partial 失敗"
+  expect_rc "多一份 label 不在名單的 partial 時 finalize 拒絕" 1 fin-extra "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new
+  grep -q '_PARTIAL_new2 不在 PART_LABELS' "$d/fin-extra.log" || bad "fin-extra 的原因不對：$(grep FATAL "$d/fin-extra.log")"
+  expect_rc "名單含 new2 時，new 與 new2 重疊太多 → finalize 拒絕" 1 fin-overlap "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new,new2
+  grep -q '沒有剛好接上' "$d/fin-overlap.log" || bad "fin-overlap 的原因不對：$(grep FATAL "$d/fin-overlap.log")"
+  # 小時有缺口：old 00–11、new 13–23（hour=12 沒人匯）
+  B="${s3root}/cut4/traces"
+  run_bi c4-old "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=00-11 PART_LABEL=old || bad "cut4 old partial 失敗"
+  run_bi c4-new "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=13-23 PART_LABEL=new || bad "cut4 new partial 失敗"
+  expect_rc "小時有缺口時 finalize 拒絕" 1 fin-gap "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new
+  grep -q '沒有剛好接上' "$d/fin-gap.log" || bad "fin-gap 的原因不對：$(grep FATAL "$d/fin-gap.log")"
+  # 檔名不是 partial 寫的（例如手動留的 _PARTIAL_old.bak）
+  as_user bi_export "${CH_PODS[0]}" "INSERT INTO FUNCTION s3('${B}/dt=${D}/_PARTIAL_old.bak', 'JSONEachRow') SELECT 1 AS x SETTINGS s3_truncate_on_insert = 1" > "$d/bak.out"
+  run_bi c4-old2 "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=00-12 PART_LABEL=old || bad "cut4 old 重跑失敗"
+  expect_rc "有 _PARTIAL_old.bak 時 finalize 拒絕" 1 fin-bak "$img" "$IP_BI" "$B" MODE=finalize "EXPORT_DATE=${D}" PART_LABELS=old,new
+  grep -q '_PARTIAL_old.bak 不是 partial 寫的檔名' "$d/fin-bak.log" || bad "fin-bak 的原因不對：$(grep FATAL "$d/fin-bak.log")"
+
+  log "參數防呆"
+  B="${s3root}/neg/traces"
+  expect_rc "整天匯出不能跳過 ingest 新鮮度" 2 n1 "$img" "$IP_BI" "$B" "EXPORT_DATE=${D}" SKIP_INGEST_LAG_CHECK=1
+  expect_rc "小時範圍顛倒" 2 n2 "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=13-05 PART_LABEL=old
+  expect_rc "label 含大寫／符號" 2 n3 "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D}" EXPORT_HOURS=00-13 PART_LABEL=Old!
+  expect_rc "partial 沒給日期" 2 n4 "$img" "$IP_BI" "$B" MODE=partial EXPORT_HOURS=00-13 PART_LABEL=old
+  expect_rc "不認得的 MODE" 2 n5 "$img" "$IP_BI" "$B" MODE=merge "EXPORT_DATE=${D}"
+  expect_rc "partial 範圍內整小時 0 列" 1 n6 "$img" "$IP_BI" "$B" MODE=partial "EXPORT_DATE=${D0}" EXPORT_HOURS=00-00 PART_LABEL=old HOUR_RETRIES=0
+  grep -q '來源 0 列' "$d/n6.log" || bad "n6 的原因不是來源 0 列：$(grep -E 'FATAL|0 列' "$d/n6.log" | head -2)"
+  rm_test chnv-bi-old25
+  ((fail == 0)) || die "BI 匯出模式有檢查沒過（log 在 ${d}）"
+}
+
 stage_down() {
   log "down：刪除測試容器與網路"
   local ids; ids=$(docker ps -aq --filter label=ch-newver=1)
@@ -668,9 +828,9 @@ stage_down() {
 [[ ${1:-} == prepare || -z ${1:-} ]] || docker_local
 case ${1:-} in
   prepare) stage_prepare;; up) stage_up;; regen) stage_regen;; migrate) stage_migrate;; init-mv) stage_init_mv;;
-  ingest) stage_ingest;; gateway) stage_gateway;; signoz) stage_signoz;; verify) stage_verify;; bi) stage_bi;; down) stage_down;;
+  ingest) stage_ingest;; gateway) stage_gateway;; signoz) stage_signoz;; verify) stage_verify;; bi) stage_bi;; bimodes) stage_bimodes;; down) stage_down;;
   # 會繼續往下跑的 stage 用獨立程序執行：函式放在 || 左邊時 bash 會關掉它裡面的 set -e
   all) stage_prepare; stage_up; stage_migrate; stage_init_mv; stage_ingest
-       rc=0; for st in gateway signoz verify bi; do bash "$CHNV_RUN" "$st" || rc=1; done; exit $rc;;
+       rc=0; for st in gateway signoz verify bi bimodes; do bash "$CHNV_RUN" "$st" || rc=1; done; exit $rc;;
   *) sed -n 2,22p "$0"; exit 2;;
 esac

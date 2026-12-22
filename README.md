@@ -266,6 +266,46 @@ S3 上少了哪天的 `_SUCCESS` 就是哪天沒送成。exit code：1 = 某小�
 目前沒有接告警，BI 那邊抓不到 `_SUCCESS` 是唯一訊號；若有 kube-state-metrics，可加
 `time() - kube_cronjob_status_last_successful_time{cronjob="bi-traces-export"} > 26*3600`。
 
+### 新 cluster（sre-internal-eks）與切換日
+
+新 cluster 用同一個 chart＋`sre-internal-eks/bi-export-values.yaml`（namespace `sre-signoz`、bucket **`signozformat-data`**、image 同 CHI 26.8），
+**只用 `scripts/bi-export-deploy.sh` 部署**（render 檢查、差異、部署後核對；一次性工作也從它跑，確保 Job 用的是檢查過的腳本）。
+切換前 CronJob 是暫停的（`suspend: true`）：沒有真實流量，排程跑了只會因整小時 0 列／ingest 落後而失敗。
+
+```bash
+KCTX=<新 cluster context> bash scripts/bi-export-deploy.sh               # 檢查＋差異
+KCTX=<新 cluster context> CONFIRM=yes RUN=probe bash scripts/bi-export-deploy.sh   # 部署並驗證連線、帳號、S3 讀寫列權限（寫 _probe/）
+```
+
+切換那一天（台北日 **D**，在 **H** 點切流量）兩邊各只有半天資料，平常的整天匯出兩邊都會失敗。所以 dt=D 用一次性工作拼起來：
+每邊匯自己有資料的小時（交界那一小時兩邊都匯，各是自己那一段），檔名 `hour=HH/part-<label>.parquet`、各寫一個 `_PARTIAL_<label>`；
+舊的那份複製到新 bucket 後，`finalize LABELS=old,new` 核對：`_PARTIAL_*` 剛好是 old、new 兩份，小時範圍依序接上
+（最多共用交界那一小時）、蓋滿 00–23，每個 part 檔的列數＝記錄的、沒有多餘的檔，才寫 `_SUCCESS`。
+partial 失敗要重跑時**用同一個 label**（同路徑覆寫）；換 label 會多出一份，finalize 會拒絕。partial 也不會寫進已有 `_SUCCESS` 的日期。
+
+1. **事前**：舊 cluster 的 release 升到 chart 1.1.0（舊 cluster 用預設 values，render 只有匯出腳本 ConfigMap 改變——腳本多了上述模式，平常的路徑不變）：
+   `helm template bi-export ./bi-export-chart -n signoz | kubectl --context "$OLD_KCTX" diff -f -` 確認只有 ConfigMap 差異後
+   `helm --kube-context "$OLD_KCTX" upgrade bi-export ./bi-export-chart -n signoz`（`OLD_KCTX`＝舊 cluster 186 sre-cluster 的 context）。
+   SRE：新 bucket 套 `bi-export-chart/s3-lifecycle.json`、給 BI 的 role 讀取權限。
+2. **切換時間**：在 D 當天 04:00（舊 cluster 匯 dt=D-1）跑完之後。
+3. **切換後**：舊 cluster 的 CronJob 暫停（`helm --kube-context "$OLD_KCTX" upgrade bi-export ./bi-export-chart -n signoz --set suspend=true`），避免它隔天去匯半天的 dt=D。
+4. **D+1 台北 04:00 之後**（晚到的資料落地）：
+   - 舊 cluster：先確認舊 collector 在 kafka-ui 的 consumer lag 是 0，再匯 00–H（它已不再進資料，所以跳過新鮮度檢查）：
+     `helm template bi-export ./bi-export-chart -n signoz -s templates/oneoff-job.yaml --set-string oneOff.mode=partial,oneOff.id=$(date +%s),oneOff.date=D,oneOff.hours=00-H,oneOff.label=old --set oneOff.skipIngestLagCheck=true | kubectl --context "$OLD_KCTX" create -f -`
+     （之後 `kubectl --context "$OLD_KCTX" -n signoz logs -f job/bi-traces-export-partial-<id>` 看到「完成 partial」才算好）
+   - 新 cluster：`KCTX=… RUN=partial DATE=D HOURS=H-23 LABEL=new bash scripts/bi-export-deploy.sh`
+   - 有兩邊權限的人（SRE）：`aws s3 sync s3://signoz-format-data/traces/dt=D/ s3://signozformat-data/traces/dt=D/ --exclude '*' --include '_PARTIAL_old' --include 'hour=*/part-old.parquet'`
+     （只帶這兩種檔：萬一舊 bucket 的 dt=D 有別的東西，例如 `_SUCCESS`，不會被帶過去讓 BI 提早讀）
+   - 新 cluster：`KCTX=… RUN=finalize DATE=D LABELS=old,new bash scripts/bi-export-deploy.sh` → 寫 `_SUCCESS`
+5. **新 cluster 開排程**：values 改 `suspend: false`，`CONFIRM=yes` 重新部署。時機：第 4 步完成、**且 D+1 台北 05:00 之後**、D+2 04:00 之前。
+   （CronJob 有 `startingDeadlineSeconds: 3600`：暫停期間錯過的 04:00，在一小時內解除暫停會被補跑成整天匯出 dt=D，而新 cluster 只有半天，必定失敗。）
+
+BI 端：dt ≤ D-1 讀舊 bucket `signoz-format-data`、dt ≥ D 讀新 bucket `signozformat-data`。dt=D 的小時目錄裡是 `part-old.parquet`／`part-new.parquet`
+（交界小時兩個都有），不是 `data.parquet`——BI 要讀整個 `hour=HH/` 目錄，不能寫死檔名。只讀有 `_SUCCESS` 的 dt 這條規則不變。
+
+`scripts/check-bi-export.sh`、`scripts/check-bi-integrity.sh` 是舊 cluster 的工具（namespace `signoz`、寫死 `data.parquet`）：
+對 dt=D 它們會報讀不到檔、或把 part 檔標成 `!!`，這是預期的。dt=D 的核對以 finalize 的 log 為準（每小時列數、總列數）。
+
 ## SigNoz Dashboard 備份 / 還原（`signoz/dashboards/`）
 
 Dashboard 只存在 SigNoz 的 SQLite 裡，改壞了沒有 git 可以退。改之前先備份，改完存一份結果：

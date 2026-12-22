@@ -17,6 +17,14 @@ data:
     #   ${S3_BASE_URL}/dt=YYYY-MM-DD/hour=HH/data.parquet   24 個，Hive 分區路徑，Spark/Athena 直接認
     #   ${S3_BASE_URL}/dt=YYYY-MM-DD/_SUCCESS                24 小時列數全對才寫；內容是 JSON manifest
     #
+    # 模式（MODE，一次性工作見 values.yaml 的 oneOff；平常的 CronJob／backfill 都是 export）：
+    #   export    上面那樣匯一整天，寫 _SUCCESS
+    #   partial   只匯 EXPORT_HOURS（HH-HH）那幾個小時，檔名 hour=HH/part-${PART_LABEL}.parquet，寫 _PARTIAL_${PART_LABEL}，不寫 _SUCCESS。
+    #             切換 cluster 當天，新舊兩邊各匯自己有資料的那幾個小時（交界那一小時兩邊都匯，各是自己那一段）
+    #   finalize  不讀 ClickHouse 的表：_PARTIAL_* 必須剛好是 PART_LABELS（例如 old,new）那幾份、小時範圍依序接上
+    #             （相鄰兩份最多共用交界那一小時）、蓋滿 00–23，每個 part 檔的列數＝記錄的列數、沒有多餘的檔，才寫 _SUCCESS
+    #   probe     寫一個 3 列的 Parquet 到 <bucket>/_probe/ 再讀回、列目錄、讀一下 signoz_index_v3：驗證連線、帳號、S3 權限
+    #
     # 冪等：同路徑覆寫（s3_truncate_on_insert），同一天重跑不會疊資料。
     # 已知限制：role 沒有 DeleteObject，重跑一個已成功的日期時，舊的 _SUCCESS 在重寫期間（幾分鐘）
     #   仍然存在；回補已完成的日期請先通知 BI。
@@ -28,6 +36,16 @@ data:
 
     # log 走 stderr：export_hour 的 stdout 是回傳值（列數），不能混進去
     log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+    fatal() { log "FATAL $1"; exit "${2:-1}"; }   # fatal <訊息> [結束碼]
+
+    MODE="${MODE:-export}"
+    case "$MODE" in export|partial|finalize|probe) ;; *) fatal "MODE 只能是 export／partial／finalize／probe，收到 '${MODE}'" 2;; esac
+    if [[ "${SKIP_INGEST_LAG_CHECK:-}" == 1 && "$MODE" != partial ]]; then
+      fatal "SKIP_INGEST_LAG_CHECK 只能用在 partial（整天匯出一定要確認 ingest 沒積壓）" 2
+    fi
+    # _SUCCESS 的結構（對 BI 的契約）；_PARTIAL_* 多一欄 part（檔名）
+    MANI_STRUCT='export_date String, timezone String, total_rows UInt64, hour_rows Map(String, UInt64), exported_at String'
+    PART_STRUCT="${MANI_STRUCT}, part String"
 
     # 所有 query 設定都用 client 參數帶，不寫在 SQL 的 SETTINGS 子句：
     # INSERT ... SELECT ... SETTINGS 的設定只掛在 SELECT 那半邊，max_memory_usage（ProcessList 在開跑前讀）
@@ -49,8 +67,27 @@ data:
         "$@"
     }
 
+    # ---- probe：只驗證權限與連線，不碰 traces/ ------------------------------------------
+    if [[ "$MODE" == probe ]]; then
+      probe_dir="${S3_BASE_URL%/*}/_probe"    # bucket lifecycle 的 _probe/ 規則 1 天後自動刪
+      probe="${probe_dir}/bi-export-probe-$(date -u +%Y%m%dT%H%M%SZ).parquet"
+      ch -q "INSERT INTO FUNCTION s3('${probe}', 'Parquet') SELECT number AS n FROM numbers(3)" || fatal "寫入 ${probe} 失敗（S3 PutObject 權限／remote_url_allow_hosts／bucket 名稱）"
+      n="$(ch -q "SELECT count() FROM s3('${probe}', 'Parquet')")" || fatal "讀回 ${probe} 失敗（GetObject）"
+      [[ "$n" == 3 ]] || fatal "讀回 ${probe} 的列數是 '${n}'，應為 3"
+      listed="$(ch --use_hive_partitioning 0 -q "SELECT count() FROM s3('${probe_dir}/bi-export-probe-*.parquet', 'One')")" || fatal "列 ${probe_dir}/ 失敗（ListBucket，finalize 需要）"
+      (( listed >= 1 )) || fatal "列 ${probe_dir}/ 看不到剛寫的檔"
+      recent="$(ch -q "SELECT count() FROM ${CH_DATABASE}.signoz_index_v3 WHERE ts_bucket_start >= toUnixTimestamp(now()) - 7200")" || fatal "讀 ${CH_DATABASE}.signoz_index_v3 失敗"
+      log "probe 通過：寫入並讀回 ${probe}（3 列）、列目錄（${listed} 個 probe 檔）、signoz_index_v3 最近 2 小時 ${recent} 列"
+      exit 0
+    fi
+
     # ---- 決定匯出哪一天 -------------------------------------------------------------
     # 三種來源，優先序：EXPORT_DATE（單日）> BACKFILL_DATES + JOB_COMPLETION_INDEX（Indexed Job 依序回補）> 昨天。
+    # partial／finalize 一定要明講日期（切換當天的一次性工作，不能默默用「昨天」）。
+    if [[ "$MODE" != export && -z "${EXPORT_DATE:-}" ]]; then fatal "MODE=${MODE} 要明確給 EXPORT_DATE" 2; fi
+    if [[ "$MODE" == finalize && ! "${PART_LABELS:-}" =~ ^[a-z0-9]{1,16}(,[a-z0-9]{1,16})+$ ]]; then
+      fatal "finalize 要給 PART_LABELS＝這一天應有的 partial label，逗號分隔、至少兩個（例如 old,new），收到 '${PART_LABELS:-}'" 2
+    fi
     if [[ -z "${EXPORT_DATE:-}" && -n "${BACKFILL_DATES:-}" ]]; then
       read -r -a _dates <<< "$BACKFILL_DATES"
       EXPORT_DATE="${_dates[${JOB_COMPLETION_INDEX:?BACKFILL_DATES 需要 Indexed Job}]:?index 超出 BACKFILL_DATES}"
@@ -76,22 +113,53 @@ data:
       log "FATAL ${EXPORT_DATE} 超過 ${MAX_AGE_DAYS} 天，來源可能已被 TTL 刪掉一部分，拒絕匯出"; exit 2
     fi
 
+    # ---- 要匯哪幾個小時、寫成什麼檔名 ------------------------------------------------------
+    H_FROM=0; H_TO=23; OUT_NAME=data.parquet
+    if [[ "$MODE" == partial ]]; then
+      if [[ ! "${EXPORT_HOURS:-}" =~ ^([0-9]{2})-([0-9]{2})$ ]]; then fatal "EXPORT_HOURS 要是 HH-HH（例如 00-13），收到 '${EXPORT_HOURS:-}'" 2; fi
+      H_FROM=$((10#${BASH_REMATCH[1]})); H_TO=$((10#${BASH_REMATCH[2]}))
+      if (( H_FROM > H_TO || H_TO > 23 )); then fatal "EXPORT_HOURS='${EXPORT_HOURS}' 不是 00–23 內由小到大的範圍" 2; fi
+      if [[ ! "${PART_LABEL:-}" =~ ^[a-z0-9]{1,16}$ ]]; then fatal "PART_LABEL 只能是 1–16 個小寫英數字（例如 old／new），收到 '${PART_LABEL:-}'" 2; fi
+      OUT_NAME="part-${PART_LABEL}.parquet"
+    fi
+
     # ---- ingest 新鮮度：pipeline（Kafka/collector）若積壓，昨天的資料還沒全部落地，現在匯出會少 ----
     # timestamp <= now()：gateway 放行「未來 1 小時內」的時鐘偏差 client，不排除的話 max(timestamp) 永遠在未來、
     # lag 變負數，檢查等於沒做（2026-09-10 首跑實測 -3342s）。代價：pipeline 剛停不到 1 小時偵測不到，
     # 但我們要的是「昨天的資料全落地了沒」，能抓到的是消費積壓數小時那種情況，這就夠了。
-    lag="$(ch -q "SELECT dateDiff('second', max(timestamp), now()) FROM ${CH_DATABASE}.signoz_index_v3 WHERE ts_bucket_start >= toUnixTimestamp(now()) - 7200 AND timestamp <= now()")"
-    if [[ -z "$lag" ]] || (( lag > MAX_INGEST_LAG_SECONDS )); then
-      log "FATAL 最新 span 距今 ${lag:-N/A} 秒 > ${MAX_INGEST_LAG_SECONDS}，ingest 可能積壓，拒絕匯出（等 pipeline 追上再重跑）"; exit 3
+    # finalize 不讀表，不用查；partial 可以明確跳過（切換後舊 cluster 不再進資料，最新 span 一定越來越舊——
+    #   這時要由人先確認舊 pipeline 已消化完，例如 kafka-ui 上舊 collector 的 consumer lag 是 0）。
+    if [[ "$MODE" == finalize ]]; then
+      lag_note="不讀表"
+    elif [[ "${SKIP_INGEST_LAG_CHECK:-}" == 1 ]]; then
+      lag_note="ingest 新鮮度未檢查"; log "WARN 跳過 ingest 新鮮度檢查（SKIP_INGEST_LAG_CHECK=1）：請確認這個 cluster 的 pipeline 已消化完"
+    else
+      lag="$(ch -q "SELECT dateDiff('second', max(timestamp), now()) FROM ${CH_DATABASE}.signoz_index_v3 WHERE ts_bucket_start >= toUnixTimestamp(now()) - 7200 AND timestamp <= now()")"
+      if [[ -z "$lag" ]] || (( lag > MAX_INGEST_LAG_SECONDS )); then
+        log "FATAL 最新 span 距今 ${lag:-N/A} 秒 > ${MAX_INGEST_LAG_SECONDS}，ingest 可能積壓，拒絕匯出（等 pipeline 追上再重跑）"; exit 3
+      fi
+      lag_note="ingest lag ${lag}s"
     fi
 
     DAY_PREFIX="${S3_BASE_URL}/dt=${EXPORT_DATE}"
-    log "開始匯出 dt=${EXPORT_DATE} (${EXPORT_TZ}) → ${DAY_PREFIX}/  (ingest lag ${lag}s)"
+    if [[ "$MODE" == export ]]; then
+      log "開始匯出 dt=${EXPORT_DATE} (${EXPORT_TZ}) → ${DAY_PREFIX}/  (ingest lag ${lag}s)"   # 平常的路徑：字句維持原樣
+    else
+      log "開始匯出（${MODE}）dt=${EXPORT_DATE} (${EXPORT_TZ}) hours=$(printf '%02d-%02d' "$H_FROM" "$H_TO") → ${DAY_PREFIX}/  (${lag_note})"
+    fi
+
+    # partial 不能寫進已發布（有 _SUCCESS）的日期：BI 會立刻讀到 data.parquet＋part 檔兩份
+    if [[ "$MODE" == partial ]]; then
+      published="$(ch --use_hive_partitioning 0 -q "SELECT countIf(_file = '_SUCCESS') FROM s3('${DAY_PREFIX}/_*', 'One')")" || fatal "列 ${DAY_PREFIX}/ 失敗"
+      [[ "$published" == 0 ]] || fatal "${DAY_PREFIX}/_SUCCESS 已存在（這一天已經匯出過），partial 不能寫進已發布的日期" 2
+    fi
 
     # 超過 hot retention（3 天）的日期 parts 在 S3 冷層，讀取明顯慢；只提醒，不擋。
+    if [[ "$MODE" != finalize ]]; then
     cold_parts="$(ch -q "SELECT count() FROM system.parts WHERE database = '${CH_DATABASE}' AND table = 'signoz_index_v3' AND active AND disk_name != 'default' AND partition IN (toString(toDate('${EXPORT_DATE}') - 1), '${EXPORT_DATE}')")"
     if (( cold_parts > 0 )); then
       log "WARN 這一天有 ${cold_parts} 個 part 在 S3 冷層，每小時會比平常慢很多；若超時可加大 export.queryMaxSeconds"
+    fi
     fi
 
     # ---- 欄位清單：對 BI 的契約，刻意不用 SELECT * -------------------------------------
@@ -154,7 +222,7 @@ data:
     # 注意：這個函式在 if 條件裡被呼叫，bash 會在裡面停用 set -e，所以每一步都要自己 || return。
     export_hour() {
       local hh="$1" start="${EXPORT_DATE} $1:00:00" path where src dst
-      path="${DAY_PREFIX}/hour=${hh}/data.parquet"
+      path="${DAY_PREFIX}/hour=${hh}/${OUT_NAME}"
       where="$(hour_where "$start")"
 
       # 先數來源再寫：寫完後 Parquet footer 的列數必須 >= 來源（中間若有晚到資料只會變多）。
@@ -177,10 +245,90 @@ data:
       echo "$dst"
     }
 
+    # ---- finalize：核對各 part 檔與 _PARTIAL_* 一致、24 小時都有資料，算出整天的 hour_rows ----------
+    # 讀 S3 一律 use_hive_partitioning 0：路徑上的 dt=／hour= 不要變成欄位
+    finalize_check() {
+      local mani files f hh name n k part d tz rows h file label lo hi cnt prev_hi prev_lo
+      declare -A want=() got=() hour_sum=() expect=() seen=() l_lo=() l_hi=() l_cnt=()
+      IFS=',' read -r -a _labels <<< "$PART_LABELS"
+      for label in "${_labels[@]}"; do
+        [[ -z "${expect[$label]+x}" ]] || fatal "PART_LABELS 裡 ${label} 重複" 2
+        expect[$label]=1
+      done
+      # 先列檔名（內容讀不出 hour_rows 的檔，ARRAY JOIN 後會整個消失，要另外擋）
+      files="$(ch --use_hive_partitioning 0 -q "SELECT _file FROM s3('${DAY_PREFIX}/_PARTIAL_*', 'One') ORDER BY _file FORMAT TSVRaw")" || fatal "列 ${DAY_PREFIX}/_PARTIAL_* 失敗"
+      while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        [[ "$f" =~ ^_PARTIAL_([a-z0-9]{1,16})$ ]] || fatal "${DAY_PREFIX}/${f} 不是 partial 寫的檔名（殘留檔？先確認再處理，不要直接刪）"
+        [[ -n "${expect[${BASH_REMATCH[1]}]+x}" ]] || fatal "${f} 不在 PART_LABELS（${PART_LABELS}）裡：多跑了一次不同 label 的 partial？先確認是哪一份再處理，不要直接刪"
+      done <<< "$files"
+      mani="$(ch --use_hive_partitioning 0 -q "SELECT _file, part, export_date, timezone, k, v FROM s3('${DAY_PREFIX}/_PARTIAL_*', 'JSONEachRow', '${PART_STRUCT}') ARRAY JOIN mapKeys(hour_rows) AS k, mapValues(hour_rows) AS v ORDER BY _file, k FORMAT TSV")" \
+        || fatal "讀不到 ${DAY_PREFIX}/_PARTIAL_*"
+      [[ -n "$mani" ]] || fatal "${DAY_PREFIX}/ 底下沒有任何 _PARTIAL_*（新舊兩邊的 partial 都跑完、舊的檔也複製過來了嗎？）"
+      while IFS=$'\t' read -r file part d tz hh rows; do
+        [[ "$file" =~ ^_PARTIAL_([a-z0-9]{1,16})$ ]] || fatal "${DAY_PREFIX}/${file} 不是 partial 寫的檔名（殘留檔？先確認再處理）"
+        label=${BASH_REMATCH[1]}
+        [[ -n "${expect[$label]+x}" ]] || fatal "${file} 不在 PART_LABELS（${PART_LABELS}）裡：多跑了一次不同 label 的 partial？先確認是哪一份再處理，不要直接刪"
+        [[ "$part" == "part-${label}.parquet" ]] || fatal "${file} 記錄的檔名是 ${part}，應為 part-${label}.parquet"
+        [[ "$d" == "$EXPORT_DATE" && "$tz" == "$EXPORT_TZ" ]] || fatal "${file} 的日期／時區是 ${d}／${tz}，不是 ${EXPORT_DATE}／${EXPORT_TZ}"
+        [[ "$hh" =~ ^([01][0-9]|2[0-3])$ && "$rows" =~ ^[0-9]+$ ]] || fatal "${file} 內容看不懂：${hh} ${rows}"
+        [[ -z "${want["${hh}/${part}"]+x}" ]] || fatal "${file} 裡 hour=${hh} 出現兩次"
+        want["${hh}/${part}"]=$rows
+        seen[$label]=1
+        h=$((10#$hh)); cnt=${l_cnt[$label]:-0}
+        (( cnt == 0 )) && { l_lo[$label]=$h; l_hi[$label]=$h; }
+        lo=${l_lo[$label]}; hi=${l_hi[$label]}
+        (( h < lo )) && l_lo[$label]=$h
+        (( h > hi )) && l_hi[$label]=$h
+        l_cnt[$label]=$((cnt + 1))
+      done <<< "$mani"
+      for label in "${_labels[@]}"; do [[ -n "${seen[$label]+x}" ]] || fatal "缺 _PARTIAL_${label}（那一邊的 partial 沒跑完，或檔案還沒複製過來）"; done
+      # 小時範圍：每份連續；依起點排序後，第一份從 00 開始、最後一份到 23，相鄰兩份接上且最多重疊交界那一小時
+      prev_hi=-1; prev_lo=-1
+      while read -r lo hi label; do
+        cnt=${l_cnt[$label]}
+        (( cnt == hi - lo + 1 )) || fatal "_PARTIAL_${label} 的小時不連續（$(printf '%02d' "$lo")–$(printf '%02d' "$hi") 只有 ${cnt} 個小時）"
+        if (( prev_hi < 0 )); then
+          (( lo == 0 )) || fatal "最早的 _PARTIAL_${label} 從 $(printf '%02d' "$lo") 開始，00 起沒有資料"
+        else
+          (( lo == prev_hi || lo == prev_hi + 1 )) && (( lo > prev_lo && hi > prev_hi )) \
+            || fatal "_PARTIAL_${label}（$(printf '%02d' "$lo")–$(printf '%02d' "$hi")）跟前一份（到 $(printf '%02d' "$prev_hi")）沒有剛好接上：有缺口或重疊超過交界那一小時"
+        fi
+        prev_lo=$lo; prev_hi=$hi
+      done < <(for label in "${_labels[@]}"; do echo "${l_lo[$label]} ${l_hi[$label]} ${label}"; done | sort -n -k1,1 -k2,2)
+      (( prev_hi == 23 )) || fatal "最晚的一份只到 $(printf '%02d' "$prev_hi")，沒有蓋到 23"
+      # 'One' 格式只列檔、不讀內容；hour=*/* 連非 parquet 的殘留檔也會列出來
+      files="$(ch --use_hive_partitioning 0 -q "SELECT _path FROM s3('${DAY_PREFIX}/hour=*/*', 'One') ORDER BY _path FORMAT TSVRaw")" || fatal "列 ${DAY_PREFIX}/hour=*/ 失敗"
+      while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        [[ "$f" =~ /hour=([0-9]{2})/([^/]+)$ ]] || fatal "看不懂的路徑：${f}"
+        hh=${BASH_REMATCH[1]}; name=${BASH_REMATCH[2]}
+        [[ -n "${want["${hh}/${name}"]+x}" ]] || fatal "hour=${hh}/${name} 不在任何 _PARTIAL_ 裡（殘留檔？先確認來源再處理，不要直接刪）"
+        n="$(ch --use_hive_partitioning 0 -q "SELECT count() FROM s3('${DAY_PREFIX}/hour=${hh}/${name}', 'Parquet')")" || fatal "讀 hour=${hh}/${name} 失敗"
+        rows=${want["${hh}/${name}"]}
+        [[ "$n" =~ ^[0-9]+$ ]] && (( n == rows )) || fatal "hour=${hh}/${name} 有 ${n} 列，_PARTIAL_ 記錄 ${rows} 列（複製不完整？）"
+        got["${hh}/${name}"]=1
+        hour_sum[$hh]=$(( ${hour_sum[$hh]:-0} + n ))   # 值先展開再算，不在算式裡用關聯陣列下標
+      done <<< "$files"
+      for k in "${!want[@]}"; do [[ -n "${got[$k]+x}" ]] || fatal "_PARTIAL_ 記錄了 ${k}，但檔案不存在"; done
+      TOTAL=0; HOUR_ROWS_MAP=""
+      for h in $(seq 0 23); do
+        hh="$(printf '%02d' "$h")"
+        rows=${hour_sum[$hh]:-0}
+        (( rows > 0 )) || fatal "hour=${hh} 沒有任何資料（兩邊的 partial 小時範圍沒接上？）"
+        log "hour=${hh} rows=${rows}"
+        TOTAL=$((TOTAL + rows))
+        HOUR_ROWS_MAP="${HOUR_ROWS_MAP:+${HOUR_ROWS_MAP}, }'${hh}', ${rows}"
+      done
+    }
+
     # ---- 主迴圈 -----------------------------------------------------------------------
     TOTAL=0
     HOUR_ROWS_MAP=""
-    for h in $(seq 0 23); do
+    if [[ "$MODE" == finalize ]]; then
+      finalize_check
+    else
+    for h in $(seq "$H_FROM" "$H_TO"); do
       hh="$(printf '%02d' "$h")"
       t0=$SECONDS
       rows=""
@@ -197,13 +345,27 @@ data:
       TOTAL=$((TOTAL + rows))
       HOUR_ROWS_MAP="${HOUR_ROWS_MAP:+${HOUR_ROWS_MAP}, }'${hh}', ${rows}"
     done
+    fi
+
+    # ---- partial：寫這一段的 manifest，不寫 _SUCCESS（等 finalize） ----
+    if [[ "$MODE" == partial ]]; then
+      ch -q "INSERT INTO FUNCTION s3('${DAY_PREFIX}/_PARTIAL_${PART_LABEL}', 'JSONEachRow', '${PART_STRUCT}')
+        SELECT
+          '${EXPORT_DATE}'                AS export_date,
+          '${EXPORT_TZ}'                  AS timezone,
+          ${TOTAL}                        AS total_rows,
+          map(${HOUR_ROWS_MAP})           AS hour_rows,
+          formatDateTime(now(), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS exported_at,
+          '${OUT_NAME}'                   AS part"
+      log "完成 partial dt=${EXPORT_DATE} hours=${EXPORT_HOURS} part=${OUT_NAME} total_rows=${TOTAL}（還沒寫 _SUCCESS：另一邊也完成後跑 finalize）"
+      exit 0
+    fi
 
     # ---- 完成標記：BI 看到這個檔才拉。檔名照 Hadoop 慣例，底線開頭 Spark/Athena 會忽略。 ----
     # 欄位不能叫 dt 或 hour：ClickHouse 預設開 use_hive_partitioning，路徑上的 dt=… 被視為分區欄，
     # 檔案結構裡同名的欄位會被自動拿掉（2026-09-10 首跑：5 欄變 4 欄，NUMBER_OF_COLUMNS_DOESNT_MATCH）。
     # 對 Spark 也一樣：路徑分區欄跟檔內欄位撞名會出錯，所以用 export_date。結構明確給，不讓它推斷。
-    ch -q "INSERT INTO FUNCTION s3('${DAY_PREFIX}/_SUCCESS', 'JSONEachRow',
-        'export_date String, timezone String, total_rows UInt64, hour_rows Map(String, UInt64), exported_at String')
+    ch -q "INSERT INTO FUNCTION s3('${DAY_PREFIX}/_SUCCESS', 'JSONEachRow', '${MANI_STRUCT}')
       SELECT
         '${EXPORT_DATE}'                AS export_date,
         '${EXPORT_TZ}'                  AS timezone,
@@ -211,4 +373,4 @@ data:
         map(${HOUR_ROWS_MAP})           AS hour_rows,
         formatDateTime(now(), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS exported_at"
 
-    log "完成 dt=${EXPORT_DATE} total_rows=${TOTAL}"
+    if [[ "$MODE" == export ]]; then log "完成 dt=${EXPORT_DATE} total_rows=${TOTAL}"; else log "完成 ${MODE} dt=${EXPORT_DATE} total_rows=${TOTAL}"; fi

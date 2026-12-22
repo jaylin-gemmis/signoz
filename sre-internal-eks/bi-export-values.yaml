@@ -1,0 +1,36 @@
+# 新 cluster（sre-internal-eks）的 BI Parquet 匯出：bi-export-chart＋這份 values，namespace sre-signoz。
+# 部署只用 scripts/bi-export-deploy.sh（render 檢查、差異、部署後核對、probe／partial／finalize 一次性工作）。
+# 沒寫到的值沿用 chart 預設（欄位清單、排程 UTC 20:00＝台北 04:00、每小時資源上限、重試、27 天、ingest 落後 15 分鐘拒跑）。
+clickhouse:
+  # 跟 CHI 同一顆 image（sre-internal-eks/clickhouse.yaml）：client 與 server 同版，部署腳本會核對
+  image: clickhouse/clickhouse-server:26.8.71.3
+  host: clickhouse-signoz.sre-clickhouse.svc.cluster.local
+  port: 9000
+  database: signoz_traces
+  # 帳號 bi_export：profile app_bi（26.7+ s3() 要明確允許用伺服器的 IRSA）、只能從 10.12.0.0/16 連（CHI users）。
+  # Secret 由 scripts/ch-app-users.sh（SECRET_NS=sre-signoz）產生，跟這個 Job 同 namespace。
+  user: bi_export
+  passwordSecret: clickhouse-bi-export
+
+export:
+  # 新 bucket（SRE 建在 327；舊的是 signoz-format-data）。s3() 在 ClickHouse server 裡執行，憑證是 CH pod 的
+  # SA signoz-s3-reader（IRSA sre-internal-eks-signoz-s3-access）；主機要在 CHI 的 remote_url_allow_hosts 裡（部署腳本會核對）。
+  s3BaseUrl: https://signozformat-data.s3.ap-southeast-1.amazonaws.com/traces
+
+# SRE 規則：sre-signoz 的 pod 必須 nodeSelector project＋workload=signoz；NetworkPolicy 靠 workload=signoz 放行連 ClickHouse 9000。
+# 這個 pod 不直接連 S3（s3() 由 ClickHouse 執行），所以不需要 S3 的 label 或 SA。
+podLabels:
+  project: sre-signoz-clickhouse
+  workload: signoz
+nodeSelector:
+  project: sre-signoz-clickhouse
+  workload: signoz
+# 不寫 effect＝NoSchedule、NoExecute 都容忍（signoz node 兩種 taint 都有）
+tolerations:
+  - key: dedicated
+    operator: Equal
+    value: signoz
+
+# 切換前暫停：新 cluster 沒有真實流量，排程跑了只會因「整小時 0 列」或 ingest 落後而失敗。
+# 切換後（切換日 D 的隔天台北 04:00 之後、D 的 partial／finalize 做完）改成 false 重新部署。
+suspend: true

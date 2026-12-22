@@ -19,6 +19,9 @@ spec:
   # 跑完保留一天讓人看 log，然後自動清掉
   ttlSecondsAfterFinished: 86400
   template:
+    {{- with include "bi-export.podMeta" $ | trim }}
+    {{- . | nindent 4 }}
+    {{- end }}
     spec:
       {{- include "bi-export.podSpec" (dict "root" $ "backfillDates" (join " " .)) | nindent 6 }}
 {{- end }}

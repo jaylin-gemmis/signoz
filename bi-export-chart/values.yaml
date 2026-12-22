@@ -51,3 +51,27 @@ job:
 # 日期依序跑（parallelism 1）。超過 maxAgeDays 的日期會被拒絕。請在流量低谷（UTC 20–22）執行。
 backfill:
   dates: []
+
+# ---- 新 cluster（sre-internal-eks）用；舊 cluster 不設，render 跟以前完全一樣 ----
+# SRE 規則：pod 必須帶 nodeSelector project／workload，NetworkPolicy 靠 workload=signoz 放行連 ClickHouse 9000。
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+# CronJob 是否暫停。null＝不輸出這個欄位（舊 cluster）；新 cluster 切換前設 true：沒有真實流量，排程跑了只會失敗。
+suspend: null
+
+# 一次性工作（不平常用；用法見 README「BI Parquet Export」）。mode 為空時不產生任何東西。
+#   helm template bi-export ./bi-export-chart -n <ns> -f <values> -s templates/oneoff-job.yaml --set oneOff.mode=…,oneOff.id=… | kubectl create -f -
+#   probe：寫一個 3 列的 Parquet 到 <bucket>/_probe/ 再讀回、列目錄，驗證連線、帳號、S3 讀寫列權限（不碰 traces/）
+#   partial：只匯 date 的 hours（HH-HH）這幾個小時，檔名 hour=HH/part-<label>.parquet，寫 _PARTIAL_<label>，不寫 _SUCCESS
+#     （切換當天新舊 cluster 各匯自己有的那幾個小時）；skipIngestLagCheck 只在 partial 可用（切換後舊 cluster 不再進資料）
+#   finalize：date 底下的 _PARTIAL_* 必須剛好是 labels（逗號分隔，例如 old,new）、小時依序接上蓋滿 00–23，
+#     每個 part 檔的列數＝記錄的列數、沒有多餘的檔，才寫 _SUCCESS
+oneOff:
+  mode: ""
+  id: ""
+  date: ""
+  hours: ""
+  label: ""
+  labels: ""
+  skipIngestLagCheck: false

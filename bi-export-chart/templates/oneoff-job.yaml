@@ -1,0 +1,44 @@
+{{- /*
+一次性工作：probe／partial／finalize（說明見 values.yaml 的 oneOff）。oneOff.mode 為空時不產生任何東西。
+參數格式（日期、小時範圍、label）由 export.sh 檢查，這裡只確認必要的值有給。
+*/ -}}
+{{- with .Values.oneOff }}
+{{- if .mode }}
+{{- if not (has .mode (list "probe" "partial" "finalize")) }}
+{{- fail (printf "oneOff.mode 只能是 probe／partial／finalize，收到 %q" .mode) }}
+{{- end }}
+{{- $env := list (dict "name" "MODE" "value" .mode) }}
+{{- if ne .mode "probe" }}
+{{- $env = append $env (dict "name" "EXPORT_DATE" "value" (required "oneOff.date is required（YYYY-MM-DD）" .date)) }}
+{{- end }}
+{{- if eq .mode "partial" }}
+{{- $env = append $env (dict "name" "EXPORT_HOURS" "value" (required "oneOff.hours is required（HH-HH）" .hours)) }}
+{{- $env = append $env (dict "name" "PART_LABEL" "value" (required "oneOff.label is required（例如 old／new）" .label)) }}
+{{- end }}
+{{- if eq .mode "finalize" }}
+{{- $env = append $env (dict "name" "PART_LABELS" "value" (required "oneOff.labels is required（這一天應有的 partial label，逗號分隔，例如 old,new）" .labels)) }}
+{{- end }}
+{{- if not (kindIs "bool" .skipIngestLagCheck) }}
+{{- fail (printf "oneOff.skipIngestLagCheck 要是布林 true／false（不要用 --set-string），收到 %q" (toString .skipIngestLagCheck)) }}
+{{- end }}
+{{- if .skipIngestLagCheck }}
+{{- $env = append $env (dict "name" "SKIP_INGEST_LAG_CHECK" "value" "1") }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bi-traces-export-{{ .mode }}-{{ required "oneOff.id is required（Job 名稱後綴，例如 $(date +%s)）" .id }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  # 失敗就停，由人看 log 判斷（腳本內每小時已有重試）
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ $.Values.job.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: 86400
+  template:
+    {{- with include "bi-export.podMeta" $ | trim }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    spec:
+      {{- include "bi-export.podSpec" (dict "root" $ "backfillDates" "" "extraEnv" $env) | nindent 6 }}
+{{- end }}
+{{- end }}

@@ -6,6 +6,10 @@ metadata:
 spec:
   # UTC。見 values.yaml 的說明。
   schedule: {{ .Values.schedule | quote }}
+  {{- /* 只有 values 明確給 true／false 才輸出（舊 cluster 不設＝render 不變） */}}
+  {{- if not (kindIs "invalid" .Values.suspend) }}
+  suspend: {{ .Values.suspend }}
+  {{- end }}
   # 上一天還在跑就不開新的：兩支同時跑會讓 prod ClickHouse 吃到兩倍資源
   concurrencyPolicy: Forbid
   # 錯過排程（例如 controller 當時不在）一小時內還會補跑，超過就等明天，避免在高峰補跑
@@ -21,5 +25,8 @@ spec:
       # 靠這個 TTL 一週後自動清。
       ttlSecondsAfterFinished: 604800
       template:
+        {{- with include "bi-export.podMeta" $ | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
         spec:
           {{- include "bi-export.podSpec" (dict "root" $ "backfillDates" "") | nindent 10 }}
