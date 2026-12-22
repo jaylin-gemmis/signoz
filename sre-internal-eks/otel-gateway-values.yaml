@@ -36,8 +36,17 @@ kafka:
   brokers:
     - kafka-bootstrap.kafka.svc.cluster.local:9093
 
-# Internal NLB 先不建：切流量前才開。開之前要 SRE 提供／開好：
-#   NLB 放的子網（新 VPC 的 private subnet）、sourceRanges（HAProxy 所在網段、PlatformApi-Prod 10.139.0.0/16）、
-#   NetworkPolicy 放行 NLB → gateway 4318。在那之前用 port-forward 測。
+# 對外入口：不自建 NLB，走 SRE 的 haproxy-ingress（2026-12-22 SRE 同意）。
+#   前端 HAProxy 與 PlatformApi-Prod 都用下面的 host 連（SRE 建私有 DNS CNAME 到 haproxy-ingress 的 internal NLB，port 80）。
+#   SRE 要處理：私有 DNS（私有 zone 關聯 PlatformApi 的 VPC）、10.139 → 新 VPC 路由與 haproxy NLB 的 SG、
+#   NetworkPolicy 放行 haproxy-controller → app=otel-gateway 4318、haproxy 原樣轉送 by-connecting-ip header。
+#   切換前 HAProxy／PlatformApi 都還沒指過來，建好也不會有流量；用 SMOKE=yes SMOKE_VIA=ingress 從 haproxy 測整條路。
 internalLoadBalancer:
   enabled: false
+ingress:
+  enabled: true
+  className: haproxy
+  # haproxy 依 Host 分流，Host 要跟用戶端連線用的名稱一致（2026-12-22 定名，請 SRE 照建）：
+  hosts:
+    - otel-signoz.rddp.com       # PlatformApi-Prod 內網直打：SRE 的私有 zone rddp.com（服務用；guardian.com 是 DB 用）CNAME 到 haproxy-ingress 的 NLB
+    - otel.figoogoo.com          # 前端：瀏覽器 → BytePlus CDN → SRE 的 HAProxy → haproxy-ingress，轉送時 Host 維持原名

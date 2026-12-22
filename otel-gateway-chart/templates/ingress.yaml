@@ -1,0 +1,41 @@
+{{- /*
+新 cluster（sre-internal-eks）的對外入口：SRE 的 haproxy-ingress（ingressClass haproxy）依 Host 轉進來。
+  前端：瀏覽器 → BytePlus CDN（otel.figoogoo.com）→ SRE 的 HAProxy → 這個 Ingress → gateway 4318
+  後端：PlatformApi-Prod（10.139）→ 私有 DNS（CNAME 到 haproxy-ingress 的 internal NLB，port 80）→ 這個 Ingress
+只放行 OTLP HTTP 的三個路徑（Exact），其他路徑 haproxy 不會轉進來。
+GeoIP 靠 CDN 蓋的 by-connecting-ip header，haproxy 必須原樣轉送（不能拿掉或改寫）。
+*/ -}}
+{{- if (.Values.ingress).enabled }}{{/* 舊 release 用 --reuse-values 升級時 values 沒有 ingress，視為關閉 */}}
+{{- if not .Values.ingress.hosts }}
+{{- fail "ingress.hosts 不能是空的（沒有 host 的規則會吃掉 haproxy 上所有 Host）" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: otel-gateway
+  namespace: {{ .Release.Namespace }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ required "ingress.className is required" .Values.ingress.className }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    {{- if not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}$" .) }}
+    {{- fail (printf "ingress.hosts 要是完整的 DNS 名稱（不能空、不能有萬用字元）：%q" .) }}
+    {{- end }}
+    - host: {{ . | quote }}
+      http:
+        paths:
+          {{- range list "/v1/traces" "/v1/logs" "/v1/metrics" }}
+          - path: {{ . }}
+            pathType: Exact
+            backend:
+              service:
+                name: otel-gateway
+                port:
+                  number: 4318
+          {{- end }}
+    {{- end }}
+{{- end }}

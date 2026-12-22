@@ -6,19 +6,30 @@
 #   KCTX=<context> bash scripts/otel-gateway-deploy.sh                       檢查＋列出差異（唯讀）
 #   KCTX=<context> CONFIRM=yes bash scripts/otel-gateway-deploy.sh           檢查通過才 helm upgrade --install，之後做部署後檢查
 #     這次會刪掉上一版有的物件（例如把 NLB 關掉）時，另外要加 ALLOW_DELETE=yes，否則拒絕部署。
+#     FORCE_CONFLICTS=yes：helm 4 用 server-side apply，有人在 helm 之外改過的欄位（例如 SRE 在 Rancher 編輯）歸別人管，
+#       要改成不同的值會 conflict 失敗。看過 3c 的差異、確定要以 repo 為準時加這個，helm 會蓋掉並拿回這些欄位（只有 helm 4 有）。
 #   KCTX=<context> CONFIRM=yes SMOKE=yes bash scripts/otel-gateway-deploy.sh  另外經 port-forward 送一筆測試 span（帶 CDN header 8.8.8.8），
 #       到 ClickHouse 確認落地且 GeoIP 查出 US——驗證 mmdb 下載、Kafka、collector 整條路。會留下一筆 service.name=official-web、
 #       name=gw-deploy-smoke 的 span（30 天後 TTL 清掉）；正式切流量後少用。也可不加 CONFIRM，只對已部署的跑 SMOKE。
+#     SMOKE_VIA=ingress：改成 port-forward 到 SRE 的 haproxy-ingress（帶 Ingress 的 Host），驗證 haproxy → gateway 這段
+#       （Ingress 規則、NetworkPolicy、by-connecting-ip header 有沒有被原樣轉送）。需要 haproxy-controller namespace 的 port-forward 權限。
+#     SMOKE_VIA=url SMOKE_URL=https://otel.figoogoo.com：不 port-forward，直接打這個網址（SRE 的入口／CDN），一樣到新 cluster 的
+#       ClickHouse 確認落地＝證明這個入口真的接到新 cluster。SMOKE_RESOLVE=<IP> 繞過 DNS 直連該 IP（同綁 hosts），
+#       SMOKE_INSECURE=yes 不驗憑證（直連源站時憑證通常對不上）。
 #   RENDER_ONLY=yes bash scripts/otel-gateway-deploy.sh                     只做本機 render＋設定檢查（不連 cluster，不需 KCTX）
-#   VALUES=<檔> 可換 values（測試用，相對路徑以 repo 根目錄為準）；SMOKE_PORT 改本機 port（預設 24318）
+#   VALUES=<檔> 可換 values（測試用，相對路徑以 repo 根目錄為準）；SMOKE_PORT 改本機 port（預設 34318；不用 24318，那是本機 harness 的 chnv-gateway）
 # 需要：helm、kubectl、ruby、curl。
 set -euo pipefail
 export RUBYOPT="-Ku${RUBYOPT:+ $RUBYOPT}"
 cd "$(dirname "$0")/.."
 NS=sre-signoz RELEASE=otel-gateway CHART_DIR=otel-gateway-chart
+HAPROXY_NS=haproxy-controller HAPROXY_SVC=haproxy-ingress-kubernetes-ingress   # SRE 的 haproxy-ingress（ingressClass haproxy）
 SA=signoz-geoip-reader CH_NS=sre-clickhouse CH_POD=chi-signoz-cluster-0-0-0
 die() { echo "!! $*" >&2; exit 1; }
 [[ -f ${VALUES:=sre-internal-eks/otel-gateway-values.yaml} ]] || die "找不到 values：$VALUES"
+case ${SMOKE_VIA:=service} in service|ingress) ;; url) [[ ${SMOKE_URL:-} =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] || die "SMOKE_VIA=url 要 SMOKE_URL=http(s)://主機[:port]（不含路徑）";;
+  *) die "SMOKE_VIA 只能是 service、ingress 或 url";; esac
+[[ -z ${SMOKE_RESOLVE:-} || ($SMOKE_VIA == url && $SMOKE_RESOLVE =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$) ]] || die "SMOKE_RESOLVE 要是 IPv4，且只能跟 SMOKE_VIA=url 一起用"
 if [[ ${RENDER_ONLY:-} != yes ]]; then
   [[ -n ${KCTX:-} ]] || die "要設 KCTX（例如 KCTX=arn:aws:eks:ap-southeast-1:327006267595:cluster/sre-internal-eks）"
   K=(kubectl --context "$KCTX"); H=(helm --kube-context "$KCTX")
@@ -57,7 +68,7 @@ want_future = { "traces" => { "span" => ["start_time_unix_nano > #{tol}", "end_t
 allow_re = 'not IsMatch(resource.attributes["service.name"], '
 
 objs = docs.map { |d| "#{d["kind"]}/#{d["metadata"]["name"]}" }
-allowed = ["ConfigMap/otel-gateway-config", "Deployment/otel-gateway", "Service/otel-gateway", "Service/otel-gateway-internal"]
+allowed = ["ConfigMap/otel-gateway-config", "Deployment/otel-gateway", "Service/otel-gateway", "Service/otel-gateway-internal", "Ingress/otel-gateway"]
 (objs - allowed).then { |x| bad << "render 出預期外的物件（SA 要用 SRE 建的 #{ARGV[2]}，chart 不能建）：#{x.join(",")}" unless x.empty? }
 bad << "render 有重複的物件：#{objs.join(",")}" unless objs.uniq.size == objs.size
 
@@ -158,9 +169,36 @@ if (nlb = docs.find { |d| d["kind"] == "Service" && d["metadata"]["name"] == "ot
   end
 end
 
+# Ingress：只能走 SRE 的 haproxy、每條規則都有明確 host、只轉 OTLP HTTP 三個路徑到 otel-gateway:4318
+ing = docs.find { |d| d["kind"] == "Ingress" && d["metadata"]["name"] == "otel-gateway" }
+ing_hosts = []
+if ing
+  sp = ing["spec"] || {}
+  bad << "Ingress 的 ingressClassName 應為 haproxy（SRE 的 haproxy-ingress）：#{sp["ingressClassName"].inspect}" unless sp["ingressClassName"] == "haproxy"
+  bad << "Ingress 不能有 defaultBackend（會吃掉沒對到 host 的流量）" if sp["defaultBackend"]
+  hook = (ing.dig("metadata", "annotations") || {}).keys.grep(%r{\Ahelm\.sh/})
+  bad << "Ingress 不能帶 helm.sh/ 註記（#{hook.join(",")}：hook 不會隨 release 部署）" unless hook.empty?
+  bad << "Ingress 不設 tls（TLS 由 SRE 的 HAProxy 處理）：#{sp["tls"].inspect}" if sp["tls"]
+  want_paths = %w[/v1/traces /v1/logs /v1/metrics]
+  rules = sp["rules"].to_a
+  bad << "Ingress 沒有任何規則" if rules.empty?
+  rules.each do |r|
+    h = r["host"].to_s
+    bad << "Ingress 的 host 要是完整的 DNS 名稱（不能空、不能有萬用字元）：#{r["host"].inspect}" unless h =~ /\A(?=.{1,253}\z)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\z/
+    ing_hosts << h
+    ps = r.dig("http", "paths").to_a
+    got = ps.map { |x| [x["path"], x["pathType"], x.dig("backend", "service", "name"), x.dig("backend", "service", "port", "number")] }.sort
+    bad << "Ingress #{h} 的路徑應剛好是 #{want_paths.join("、")}（Exact）→ otel-gateway:4318：#{got.inspect}" unless got == want_paths.map { |x| [x, "Exact", "otel-gateway", 4318] }.sort
+  end
+  bad << "Ingress 有重複的 host：#{ing_hosts.inspect}" unless ing_hosts.uniq.size == ing_hosts.size
+end
+bad << "沒有任何對外入口（NLB 與 Ingress 都沒開）" unless nlb || ing
+
 File.write(ARGV[1], objs.join("\n") + "\n")
+File.write(ARGV[1] + ".hosts", ing_hosts.join("\n") + (ing_hosts.empty? ? "" : "\n"))
 if bad.empty?
-  puts "  ✅ 只送新 Kafka 的 3 個 topic、允許名單／未來時間戳／防偽造／GeoIP 處理鏈完整、用 SRE 的 SA #{ARGV[2]}、pod 符合 SRE 規則#{nlb ? "、NLB 為 internal" : "、不建 NLB"}"
+  entry = [nlb && "internal NLB", ing && "Ingress（haproxy，#{ing_hosts.join("、")}）"].compact.join("＋")
+  puts "  ✅ 只送新 Kafka 的 3 個 topic、允許名單／未來時間戳／防偽造／GeoIP 處理鏈完整、用 SRE 的 SA #{ARGV[2]}、pod 符合 SRE 規則、入口：#{entry}"
 else
   bad.each { |b| puts "  ❌ #{b}" }; exit 1
 end
@@ -203,6 +241,7 @@ echo "=== 1. render（${CHART_DIR} $(basename "$CHART" .tgz | sed 's/otel-gatewa
 helm template "$RELEASE" "$CHART" -n "$NS" -f "$V" > "$TMP/render.yaml" || die "helm template 失敗"
 ruby "$TMP/check.rb" "$TMP/render.yaml" "$TMP/objs.txt" "$SA" || die "設定檢查沒過，不部署"
 ruby "$TMP/cmdata.rb" render "$TMP/render.yaml" > "$TMP/cm.new" || die "取 render 的 ConfigMap 失敗"
+[[ $SMOKE_VIA != ingress || -s $TMP/objs.txt.hosts ]] || die "SMOKE_VIA=ingress 但這份 values 沒有開 Ingress"
 [[ ${RENDER_ONLY:-} == yes ]] && { echo "（RENDER_ONLY：不連 cluster）"; exit 0; }
 
 # kget <輸出檔> <kubectl get 參數…>：0＝取得、1＝NotFound；其他錯誤直接中止並顯示原因
@@ -215,15 +254,37 @@ kget() {
 
 smoke() {  # 經 port-forward 送一筆帶 CDN header 的 span（trace id 唯一），到 ClickHouse 確認落地、GeoIP 查出 US
   # 呼叫端是 `smoke || …`，函式內 set -e 不生效：每一步都要自己檢查
-  local port=${SMOKE_PORT:-24318} tid now code got="" i ready=0
+  local port=${SMOKE_PORT:-34318} tid now code got="" i ready=0
   tid=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(16)') && [[ $tid =~ ^[0-9a-f]{32}$ ]] || { echo "  ❌ 產生 trace id 失敗"; return 1; }
   now=$(ruby -e 'puts (Time.now.to_f * 1e9).to_i') && [[ $now =~ ^[0-9]{19}$ ]] || { echo "  ❌ 取時間失敗"; return 1; }
   ruby -rjson -rsecurerandom -e 'puts JSON.generate(resourceSpans: [{ resource: { attributes: [{ key: "service.name", value: { stringValue: "official-web" } }] },
     scopeSpans: [{ scope: { name: "gw-deploy-smoke" }, spans: [{ traceId: ARGV[0], spanId: SecureRandom.hex(8), name: "gw-deploy-smoke", kind: 1,
       startTimeUnixNano: ARGV[1], endTimeUnixNano: (ARGV[1].to_i + 1_000_000).to_s, attributes: [{ key: "deploy.smoke", value: { boolValue: true } }] }] }] }])' \
     "$tid" "$now" > "$TMP/smoke.json" || { echo "  ❌ 產生 span 失敗"; return 1; }
-  echo "=== SMOKE：port-forward svc/otel-gateway → 127.0.0.1:${port}，送 trace ${tid}"
-  "${K[@]}" -n "$NS" port-forward --address 127.0.0.1 svc/otel-gateway "${port}:4318" > "$TMP/pf.log" 2>&1 &
+  local -a hosthdr=() curlx=()
+  local url="http://127.0.0.1:${port}/v1/traces"
+  if [[ $SMOKE_VIA == url ]]; then
+    url="${SMOKE_URL%/}/v1/traces"
+    if [[ -n ${SMOKE_RESOLVE:-} ]]; then
+      local hp; hp=$(ruby -ruri -e 'u = URI(ARGV[0]); puts "#{u.host}:#{u.port}"' "$SMOKE_URL") || { echo "  ❌ 解析 SMOKE_URL 失敗"; return 1; }
+      curlx+=(--resolve "${hp}:${SMOKE_RESOLVE}" --noproxy '*')   # 走 proxy 時 --resolve 不作用，會打到 DNS 指的地方
+    fi
+    [[ ${SMOKE_INSECURE:-} != yes ]] || curlx+=(-k)
+    echo "=== SMOKE：直接 POST ${url}${SMOKE_RESOLVE:+（連到 ${SMOKE_RESOLVE}）}${curlx[*]:+ ${curlx[*]}}，送 trace ${tid}（驗證這個入口接到新 cluster）"
+  elif [[ $SMOKE_VIA == ingress ]]; then
+    # 測的是線上的路由：host 取線上 Ingress 的（本機 values 可能改了還沒部署）
+    local host; host=$("${K[@]}" -n "$NS" get ingress otel-gateway -o jsonpath='{.spec.rules[0].host}' 2> "$TMP/ing.err") \
+      || { echo "  ❌ 讀不到線上的 Ingress otel-gateway：$(head -c 200 "$TMP/ing.err")"; return 1; }
+    [[ -n $host ]] || { echo "  ❌ 線上 Ingress otel-gateway 沒有 host"; return 1; }
+    grep -qxF "$host" "$TMP/objs.txt.hosts" || echo "  ⚠️  線上 Ingress 的 host（${host}）不在這份 values 裡：測的是線上的設定"
+    hosthdr=(-H "Host: ${host}")
+    echo "=== SMOKE：port-forward ${HAPROXY_NS}/svc/${HAPROXY_SVC}:80 → 127.0.0.1:${port}，Host ${host}，送 trace ${tid}（驗證 haproxy → gateway）"
+    "${K[@]}" -n "$HAPROXY_NS" port-forward --address 127.0.0.1 "svc/${HAPROXY_SVC}" "${port}:80" > "$TMP/pf.log" 2>&1 &
+  else
+    echo "=== SMOKE：port-forward svc/otel-gateway → 127.0.0.1:${port}，送 trace ${tid}"
+    "${K[@]}" -n "$NS" port-forward --address 127.0.0.1 svc/otel-gateway "${port}:4318" > "$TMP/pf.log" 2>&1 &
+  fi
+  if [[ $SMOKE_VIA != url ]]; then
   PF_PID=$!
   for i in $(seq 1 30); do
     grep -q "Forwarding from 127.0.0.1:${port} " "$TMP/pf.log" 2>/dev/null && { ready=1; break; }
@@ -231,16 +292,21 @@ smoke() {  # 經 port-forward 送一筆帶 CDN header 的 span（trace id 唯一
     sleep 0.5
   done
   if ((ready == 0)); then
-    echo "  ❌ port-forward 沒有在 15 秒內綁好 127.0.0.1:${port}（port 被占用？）：$(tr '\n' ' ' < "$TMP/pf.log" | head -c 300)"
+    echo "  ❌ port-forward 沒有在 15 秒內綁好 127.0.0.1:${port}（port 被占用？沒有 port-forward 權限？見後面的訊息）：$(tr '\n' ' ' < "$TMP/pf.log" | head -c 300)"
     kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; PF_PID=""; return 1
   fi
-  code=$(curl -q -sS -m 10 -o "$TMP/smoke.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H 'by-connecting-ip: 8.8.8.8' \
-    --data-binary @"$TMP/smoke.json" "http://127.0.0.1:${port}/v1/traces") || code="curl 失敗"
-  kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; PF_PID=""
-  [[ $code == 200 ]] || { echo "  ❌ gateway 回 ${code}：$(head -c 200 "$TMP/smoke.out" 2>/dev/null)"; return 1; }
+  fi
+  code=$(curl -q -sS -m 10 -o "$TMP/smoke.out" -w '%{http_code}' -X POST ${hosthdr[@]+"${hosthdr[@]}"} ${curlx[@]+"${curlx[@]}"} -H 'Content-Type: application/json' -H 'by-connecting-ip: 8.8.8.8' \
+    --data-binary @"$TMP/smoke.json" "$url" 2> "$TMP/curl.err") || code="curl 失敗（結束碼 $?：$(tr '\n' ' ' < "$TMP/curl.err" | head -c 150)）"
+  if [[ -n $PF_PID ]]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; PF_PID=""; fi
+  if [[ $code != 200 ]]; then
+    echo "  ❌ 回 ${code}：$(head -c 200 "$TMP/smoke.out" 2>/dev/null)"
+    [[ $SMOKE_VIA != ingress ]] || echo "     （經 haproxy：404＝Ingress 規則／Host 沒對上；502／503／504 或 curl 逾時（結束碼 28）＝haproxy 連不到 gateway，多半是 NetworkPolicy 沒放行 ${HAPROXY_NS} → app=otel-gateway 4318）"
+    return 1
+  fi
   echo "  gateway 回 200，等 ClickHouse 落地（最多 90 秒）"
   # 用 trace id 找自己這筆；限定最近時間（ts_bucket_start 是主鍵首欄），不掃歷史／冷層；單次查詢最多 10 秒
-  local q="SELECT count(), any(attributes_string['geo.country_iso_code']) FROM signoz_traces.signoz_index_v3 WHERE ts_bucket_start >= toUnixTimestamp(now() - INTERVAL 2 HOUR) AND timestamp >= now() - INTERVAL 1 HOUR AND trace_id = '${tid}' SETTINGS max_execution_time = 10"
+  local q="SELECT count(), any(attributes_string['geo.country_iso_code']), any(attributes_string['client.address']) FROM signoz_traces.signoz_index_v3 WHERE ts_bucket_start >= toUnixTimestamp(now() - INTERVAL 2 HOUR) AND timestamp >= now() - INTERVAL 1 HOUR AND trace_id = '${tid}' SETTINGS max_execution_time = 10"
   local deadline=$((SECONDS + 90))
   while ((SECONDS < deadline)); do
     got=$("${K[@]}" --request-timeout=30s -n "$CH_NS" exec "$CH_POD" -c clickhouse -- clickhouse-client -q "$q" < /dev/null 2> "$TMP/smoke.err") \
@@ -248,9 +314,11 @@ smoke() {  # 經 port-forward 送一筆帶 CDN header 的 span（trace id 唯一
     [[ ${got%%$'\t'*} != 0 ]] && break
     sleep 3
   done
-  [[ ${got%%$'\t'*} == 1 ]] || { echo "  ❌ 90 秒內 span 沒有進 ClickHouse（筆數「${got%%$'\t'*}」；gateway → Kafka → collector 哪段斷了：看 gateway／collector log、kafka-ui lag）"; return 1; }
-  [[ ${got#*$'\t'} == US ]] || { echo "  ❌ span 進來了，但 geo.country_iso_code＝「${got#*$'\t'}」（應為 US：mmdb 沒載到或 CDN header 沒被取用）"; return 1; }
-  echo "  ✅ span 經 gateway → Kafka → collector 進到 ClickHouse，GeoIP 查出 US"
+  [[ ${got%%$'\t'*} == 1 ]] || { echo "  ❌ 90 秒內 span 沒有進新 cluster 的 ClickHouse（筆數「${got%%$'\t'*}」）$([[ $SMOKE_VIA == url ]] && echo "：回了 200 卻沒落地，最可能是這個入口接到的不是新 cluster（例如舊環境）；否則是 gateway → Kafka → collector 哪段斷了" || echo "；gateway → Kafka → collector 哪段斷了：看 gateway／collector log、kafka-ui lag")"; return 1; }
+  local geo addr; geo=$(cut -f2 <<< "$got"); addr=$(cut -f3 <<< "$got")   # 不用 read：tab 是 IFS 空白，空欄會被吃掉、後面的欄位往前移
+  [[ $addr == 8.8.8.8 ]] || { echo "  ❌ span 進來了，但 client.address＝「${addr}」，應為送出的 by-connecting-ip 8.8.8.8（header 沒被取用$([[ $SMOKE_VIA == ingress ]] && echo "，或被 haproxy 拿掉／改寫")$([[ $SMOKE_VIA == url ]] && echo "，或被這個入口／CDN 拿掉、改寫成真實來源 IP——經 CDN 時被改寫是正確的防偽造行為，代表這條路本身是通的")）"; return 1; }
+  [[ $geo == US ]] || { echo "  ❌ client.address 正確，但 geo.country_iso_code＝「${geo}」（應為 US：mmdb 沒載到或查不到）"; return 1; }
+  echo "  ✅ span 經$([[ $SMOKE_VIA == ingress ]] && echo " haproxy →")$([[ $SMOKE_VIA == url ]] && echo " ${SMOKE_URL} →") gateway → Kafka → collector 進到 ClickHouse，client.address＝8.8.8.8（header 原樣），GeoIP 查出 US"
 }
 
 # release 狀態（用 helm history：helm 3／4 都能用；helm 4 的 list 已沒有 --all）
@@ -340,7 +408,20 @@ state_now=$(rel_state)   # 獨立一行：rel_state 失敗（die 在 $() 子 she
 
 echo "=== 4. helm upgrade --install（chart 與 values 用上面檢查過的快照）"
 DEPLOY_START=$(ruby -e 'puts Time.now.utc.strftime("%Y-%m-%dT%H:%M:%S.%NZ")') || die "取時間失敗"
-if ! "${H[@]}" upgrade --install "$RELEASE" "$CHART" -n "$NS" -f "$V" --wait --timeout 10m; then
+hflags=()
+if [[ ${FORCE_CONFLICTS:-} == yes ]]; then
+  helm version --short 2>/dev/null | grep -q '^v4\.' || die "FORCE_CONFLICTS=yes 只適用 helm 4（helm 3 不用 server-side apply，不會有這種 conflict）"
+  hflags+=(--server-side=true --force-conflicts)   # --server-side 預設 auto 沿用上一版的方式；上一版若是 client-side，單給 --force-conflicts 會報錯
+  echo "  （FORCE_CONFLICTS：在 helm 之外被改過的欄位，會以這次 render 為準蓋掉）"
+fi
+if ! "${H[@]}" upgrade --install "$RELEASE" "$CHART" -n "$NS" -f "$V" --wait --timeout 10m ${hflags[@]+"${hflags[@]}"} 2>&1 | tee "$TMP/helm.out"; then
+  if grep -q 'conflict occurred while applying' "$TMP/helm.out"; then
+    echo "--- 這是 server-side apply 的欄位衝突：有人在 helm 之外（kubectl patch／edit、Rancher）改過上面那個物件的欄位。"
+    echo "    衝突的那個物件沒有被改；但 helm 會繼續套用其他物件，所以其他有變更的物件可能已經是新版（例如 ConfigMap 已換、Deployment 卻沒換）。"
+    echo "    看過 3b／3c 的差異、確定以 repo 為準，加 FORCE_CONFLICTS=yes 重跑把全部補齊；要放棄這次變更就用下面的 rollback。"
+    echo "    ${rollback}"
+    die "helm 失敗：欄位衝突（見上）"
+  fi
   # pod 常常是根本沒被建出來（admission 擋 ReplicaSet／pod），原因只在 Deployment 的 Conditions／Events
   echo "--- Deployment otel-gateway 的狀態與事件："
   "${K[@]}" -n "$NS" describe deployment otel-gateway < /dev/null 2>&1 | sed -n '/^Replicas:/p;/^Conditions:/,$p' || true
@@ -365,6 +446,11 @@ if pget "$TMP/live-cm.yaml" -n "$NS" configmap otel-gateway-config -o yaml; then
     if diff -q "$TMP/cm.live" "$TMP/cm.new" >/dev/null; then echo "  ✅ 線上 gateway ConfigMap（全部 key）＝這份 values 的 render"
     else pfail "線上 gateway ConfigMap 與 render 不同（有其他東西改了它？）"; diff -u "$TMP/cm.live" "$TMP/cm.new" | sed 's/^/    /' || true; fi
   else pfail "解析線上 ConfigMap 失敗"; fi
+fi
+if [[ -s $TMP/objs.txt.hosts ]] && pget "$TMP/ing.json" -n "$NS" ingress otel-gateway -o json; then
+  ruby -rjson -e 'j = JSON.parse(File.read(ARGV[0])); a = j.dig("status", "loadBalancer", "ingress").to_a.map { |x| x["hostname"] || x["ip"] }.compact
+    puts "  ✅ Ingress otel-gateway（#{j["spec"]["ingressClassName"]}）：#{j["spec"]["rules"].map { |r| r["host"] }.join("、")} → ADDRESS #{a.empty? ? "（haproxy 還沒回填，可稍後 kubectl get ingress 看）" : a.join(",")}"' "$TMP/ing.json" \
+    || pfail "解析線上 Ingress 失敗"
 fi
 # SMOKE 先跑，之後再看 log：SMOKE 觸發的 exporter 錯誤／重試警告也要抓到
 if [[ ${SMOKE:-} == yes ]]; then smoke || post=1; fi

@@ -73,6 +73,14 @@ internalLoadBalancer:
     - 10.168.32.0/19  # johnwick-public-b
     - 10.168.64.0/19  # johnwick-public-c
 
+# Ingress（templates/ingress.yaml）：新 cluster 經 SRE 的 haproxy-ingress 進來用；舊 cluster 不用（預設關）。
+#   hosts 是給 HAProxy／PlatformApi 的名稱（SRE 建私有 DNS CNAME 到 haproxy-ingress 的 NLB），只轉 /v1/traces、/v1/logs、/v1/metrics。
+ingress:
+  enabled: false
+  className: ""
+  hosts: []
+  annotations: {}
+
 # Memory limiter
 memoryLimiter:
   limitMib: 1800
