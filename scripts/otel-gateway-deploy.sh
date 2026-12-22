@@ -261,7 +261,7 @@ rel_state() {
       ok = h.select { |r| %w[deployed superseded].include?(r["status"]) }.map { |r| r["revision"].to_i }.max
       # 與 helm upgrade 相同：最新的是 deployed 就用它；否則用 deployed 那一版；都沒有且最新是 failed／superseded 才用最新的
       base = (h.reverse.find { |r| r["status"] == "deployed" } || (%w[failed superseded].include?(l["status"]) ? l : nil))
-      puts [l["revision"], l["status"], base ? base["revision"] : "-", ok || "-", l["chart"]].join(" ")' "$TMP/hist.json" || die "解析 helm history 失敗"
+      puts [l["revision"], l["status"], base ? base["revision"] : "-", ok || "-", l["chart"], l["updated"].to_s.delete(" ")].join(" ")' "$TMP/hist.json" || die "解析 helm history 失敗"
   elif grep -q 'release: not found' "$TMP/hist.err"; then :
   else cat "$TMP/hist.err" >&2; die "helm history 失敗（見上）"; fi
 }
@@ -289,7 +289,7 @@ if [[ -z $state ]]; then
   done < "$TMP/objs.txt"
   rollback="首次安裝失敗：看 pods 狀態，必要時 helm --kube-context \"${KCTX}\" -n ${NS} uninstall ${RELEASE}"
 else
-  read -r cur_rev cur_status base_rev good_rev cur_chart <<< "$state"
+  read -r cur_rev cur_status base_rev good_rev cur_chart _ <<< "$state"
   echo "  目前 release：revision ${cur_rev}（${cur_chart}，${cur_status}）"
   case $cur_status in
     deployed|failed|superseded) ;;
@@ -335,7 +335,8 @@ if [[ ${CONFIRM:-} != yes ]]; then
 fi
 ((deletes == 0)) || [[ ${ALLOW_DELETE:-} == yes ]] || die "這次會刪除物件（見 3a），要部署請加 ALLOW_DELETE=yes"
 # 上面的差異是對檢查當下的 release 算的：這中間若有別人部署過，差異（尤其刪除）就不準了
-[[ $(rel_state) == "$state" ]] || die "release 在檢查之後被改過（原本：${state:-不存在}）：重跑一次檢查"
+state_now=$(rel_state)   # 獨立一行：rel_state 失敗（die 在 $() 子 shell 裡）時 set -e 才會中止，不會變成空字串跟「不存在」比對成功
+[[ $state_now == "$state" ]] || die "release 在檢查之後被改過（原本：${state:-不存在}）：重跑一次檢查"
 
 echo "=== 4. helm upgrade --install（chart 與 values 用上面檢查過的快照）"
 DEPLOY_START=$(ruby -e 'puts Time.now.utc.strftime("%Y-%m-%dT%H:%M:%S.%NZ")') || die "取時間失敗"
