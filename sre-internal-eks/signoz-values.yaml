@@ -156,9 +156,25 @@ otelCollector:
 
 signoz:
   replicaCount: 1
-  # 只給叢集內用；對外入口（internal NLB＋HAProxy）另外建，見 Phase B 第 5 項。
+  # Service 只給叢集內用；對外入口走 SRE 的 haproxy-ingress（同 kafka-ui、grafana 等 *.dolanla.com）：
+  #   辦公室瀏覽器 ─https─▶ SRE 前端（Let's Encrypt *.dolanla.com 憑證、辦公室 IP 限制、擋 /api/v1/version 與 health）
+  #   ─http─▶ haproxy-ingress（internal NLB）─▶ 這個 Ingress ─▶ signoz:8080
+  # https 在前端處理 → 這裡不掛 tls、也不加 haproxy.org/ssl-redirect（前端用 http 轉進來，加了會無限轉址）。
+  # SRE 要開：sre-signoz 的 NetworkPolicy 允許 haproxy-controller → signoz pod 8080（default-deny，沒開會 503）。
   service:
     type: ClusterIP
+  ingress:
+    enabled: true
+    className: haproxy
+    annotations:
+      # haproxy-ingress 預設 timeout-server 50 秒；SigNoz 查詢最長 290 秒（下方 signoz_apiserver_timeout_max），
+      # 不拉長的話大範圍查詢會在 50 秒被 haproxy 切成 504。只作用在這個 Ingress 的 backend。
+      haproxy.org/timeout-server: "300s"
+    hosts:
+      - host: signoz.dolanla.com   # 要跟下方三個網址設定的 host 一致
+        paths:
+          - path: /
+            pathType: Prefix
   # 舊 cluster 2026-10 Prometheus 7 天：CPU ≤ 0.01 核、記憶體 ≤ 116Mi；limit 留 2Gi 給大範圍 dashboard 查詢的尖峰。
   resources:
     requests:
@@ -208,3 +224,23 @@ signoz:
     # 0.156 預設排除清單是 logs tail、livetail、/api/v1/export_raw_data；匯出被排除時自己用 10 分鐘 → max_execution_time≈605 → 一律 452。
     # 把它移出清單（逗號分隔），改吃預設 60 秒／上限 290 秒；代價是超過這時間的大匯出會被中斷。
     signoz_apiserver_timeout_excluded__routes: "/api/v1/logs/tail,/api/v3/logs/livetail"
+    # 對外網址（使用者在瀏覽器看到的，https 由 SRE 前端處理）。2026-12-22 對過 v0.156.0 原始碼：
+    # global.external_url：UI 顯示用的站台網址；alertmanager…external_url：告警通知裡「回到 SigNoz」的連結（chart 預設 http://localhost:8080）；
+    # global.allowed_origins（逗號分隔）：SSO 登入只接受從這些網址發起（pkg/global IsOriginAllowed；空＝全部放行），
+    #   Google OAuth client 的 redirect URI 要有 https://signoz.dolanla.com/api/v1/complete/google。
+    signoz_global_external__url: https://signoz.dolanla.com
+    signoz_global_allowed__origins: https://signoz.dolanla.com
+    signoz_alertmanager_signoz_external__url: https://signoz.dolanla.com
+    # root 帳號（緊急管理用）。2026-12-23 對過 v0.156.0 原始碼並在本機實測：
+    # - 第一個註冊的 Admin 就是 root；root 不能用 UI 改密碼、不能用重設連結、不能 SSO 登入，密碼只能靠這組設定改。
+    # - 每次 signoz 啟動時把 root 的 email／密碼對齊成 Secret 裡的值（email 不同會把現有 root 改名，不是另建帳號）。
+    # - 一定要用 org ID 指定現有的 org：不指定會用名稱 "default" 找，新站 org 名稱是空的 → 找不到 → 另建一個新 org（實測）。
+    #   org ID 查法：curl …/api/v2/sessions/context?email=<email>&ref=<網址> 回應裡 orgs[].id。
+    # - 密碼不合規則（≥12 字、大小寫、數字、符號）signoz 會直接起不來 → Secret 用 scripts/signoz-root-secret.sh 建（先檢查再建）。
+    signoz_user_root_enabled: true
+    signoz_user_root_org_id: 01a29794-1bac-76b2-b2c0-74e807b4ca52
+  # root 的 email／密碼放 Secret（不進 git）：鍵 SIGNOZ_USER_ROOT_EMAIL、SIGNOZ_USER_ROOT_PASSWORD。
+  # 同名時 env 優先於 envFrom → 上面 enabled／org_id 永遠以 values 為準。
+  envFrom:
+    - secretRef:
+        name: signoz-root-user
