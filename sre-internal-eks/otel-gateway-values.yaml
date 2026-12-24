@@ -2,6 +2,18 @@
 # 部署一律用 scripts/otel-gateway-deploy.sh（KCTX=<context> 先檢查＋看差異，確認後加 CONFIRM=yes）；不要直接下 helm upgrade。
 # 只寫跟 chart 預設（舊 cluster）不同的地方；collector 設定（允許名單、GeoIP、防偽造、未來時間戳）沿用 chart，兩個 cluster 一致。
 
+# CPU request 250m → 500m（2026-12-24 SRE 回報 CPU 超過 request）：切換後 ~1,800 span/s（兩 pod 平分），
+# 下午實測單 pod 0.34 核（kubelet stats/summary），新版多了 GeoIP／防偽造／允許名單；500m 留晚間尖峰空間。
+# m6a.large 專用 node 預約量 30–43%，兩台 gateway node 各多 250m 仍有餘裕（17-119 實測整台 0.76／1.93 核）。
+# 記憶體與 limit 同 chart 預設：memoryLimiter（1800/400 MiB）是配 2Gi limit 設計的，改 limit 要一起改。
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: 1
+    memory: 2Gi
+
 # SRE 已建好 SA signoz-geoip-reader（IRSA → sre-internal-eks-signoz-geoip-reader，只能讀 geoip bucket），chart 不另建。
 # 舊 chart 預設會建 signoz-s3-reader——新 cluster 的同名 SA 是 SRE 給 ClickHouse 冷層用的，建了會衝突。
 serviceAccount:
