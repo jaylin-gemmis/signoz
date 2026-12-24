@@ -1,0 +1,50 @@
+# SRE 已於 2026-12-24 13:00（台北）套用（名稱 signoz-ui-public-https，內容與本檔相同）；本檔是線上版本的紀錄，改動要先跟 SRE 對齊。
+# 用途：讓 SigNoz UI（signoz-0）可以連出公網 HTTPS，用於 Google SSO（accounts.google.com、oauth2.googleapis.com、
+# www.googleapis.com）與之後的告警通知（Slack／webhook）。
+# 2026-12-24 實測：sre-signoz 有 project-default-deny，signoz-0 連 Google 443 逾時（DNS 正常）。
+#
+# 設計：
+#   - 只選 SigNoz UI 這個 pod（component=signoz＋instance=signoz）。不用 workload=signoz：collector、otel-gateway 也帶它。
+#   - 目的地是公網，排除所有保留／內部網段（內網／VPC、loopback、link-local 含 AWS metadata 169.254.169.254、CGNAT、文件用、multicast 等）：
+#     SigNoz 有「伺服器代為發出請求」的功能（告警 webhook 等），排除內網可避免被拿來打內部服務（SSRF）。
+#   - 只開 TCP 443；DNS 由既有規則放行（實測解析正常），這裡不重複。
+#   - NetworkPolicy 是累加的：只增加這個 pod 的允許，不影響 default-deny 對其他 pod 的限制。
+# 確認選擇器只對到 signoz-0：
+#   kubectl --context "$KCTX" -n sre-signoz get pods -l app.kubernetes.io/component=signoz,app.kubernetes.io/instance=signoz
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: signoz-ui-public-https
+  namespace: sre-signoz
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: signoz
+      app.kubernetes.io/instance: signoz
+      app.kubernetes.io/name: signoz
+      project: sre-signoz-clickhouse
+      workload: signoz
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.0.2.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports:
+        - protocol: TCP
+          port: 443
