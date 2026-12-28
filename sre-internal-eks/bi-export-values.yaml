@@ -32,5 +32,6 @@ tolerations:
     value: signoz
 
 # 切換前暫停：新 cluster 沒有真實流量，排程跑了只會因「整小時 0 列」或 ingest 落後而失敗。
-# 切換後（切換日 D 的隔天台北 04:00 之後、D 的 partial／finalize 做完）改成 false 重新部署。
-suspend: true
+# 切換後（切換日 D 的隔天台北 04:00 之後；D 的 partial／finalize 可以之後再做）改成 false 重新部署。
+# 2026-12-25 13:xx 打開：D=12/24，12/25 04:00 那次（會匯 dt=12/24 全天、寫出只有新站一半的 _SUCCESS）已在暫停中錯過。
+suspend: false
